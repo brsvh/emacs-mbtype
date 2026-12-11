@@ -218,13 +218,13 @@ This list is inactive when `mbtype-korean-sans-font' is nil."
      :bold ( :family "寒蝉锦书宋"
              :weight bold
              :slant normal)
-     :italic ( :family "Kai"
+     :italic ( :family "ChillKai"
                :slant normal
                :fallbacks (( :family "LXGW WenKai GB"
                              :slant normal)
                            ( :family "LXGW WenKai"
                              :slant normal)))
-     :bold-italic ( :family "Kai"
+     :bold-italic ( :family "ChillKai"
                     :slant normal
                     :fallbacks (( :family "LXGW WenKai GB"
                                   :weight medium
@@ -461,6 +461,13 @@ together."
 Non-nil means manage that frame.  Terminal frames are always skipped.
 Change this option and call `mbtype-refresh' to update the scope."
   :type 'function
+  :group 'mbtype)
+
+(defcustom mbtype-after-refresh-hook nil
+  "Hook run after MBType refreshes managed frames and prose buffers.
+Optional extensions such as `mbtype-org' can use this hook to
+reconcile buffer-local face mappings after theme or option changes."
+  :type 'hook
   :group 'mbtype)
 
 ;;; Category faces
@@ -1780,7 +1787,8 @@ VISITED guards against cycles in face inheritance."
     (when (mbtype--eligible-p frame)
       (mbtype--apply frame)))
   (mbtype--sync-rescales)
-  (mbtype--refresh-prose-buffers))
+  (mbtype--refresh-prose-buffers)
+  (run-hooks 'mbtype-after-refresh-hook))
 
 ;;;###autoload
 (defun mbtype-refresh ()

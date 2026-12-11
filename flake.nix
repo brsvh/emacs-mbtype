@@ -70,7 +70,7 @@
                       ;
                   in
                   melpaBuild {
-                    files = ''("mbtype.el")'';
+                    files = ''("*.el")'';
 
                     meta = {
                       description = "Typography for Emacs";
