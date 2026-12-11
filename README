@@ -58,8 +58,9 @@ made outside MBType.
 (setopt mbtype-monospace-font "Triplicate A Code"
         mbtype-han-font-priority '(chinese japanese korean))
 (mbtype-mode 1)
-;; Optional: enable Serif prose in selected buffers or hooks.
+;; Optional: enable Serif prose or Org typography in selected buffers.
 (add-hook 'text-mode-hook #'mbtype-prose-mode)
+(add-hook 'org-mode-hook #'mbtype-org-mode)
 #+end_src
 
 Changes to user options take effect after ~M-x mbtype-refresh~ or the
@@ -78,8 +79,16 @@ frames are untouched.
   text and emphasis in the current buffer to Serif while keeping inline
   ~fixed-pitch~ text in Monospace scaled to follow prose size.
   Disabling affects only the current buffer.
+- ~mbtype-org-mode~ (in ~mbtype-org~): buffer-local minor mode for Org
+  buffers.  Maps Org headings to Sans, quotes and optional body prose
+  (delegating to ~mbtype-prose-mode~) to Serif, inline code, source
+  blocks, and plain text tables to Monospace scaled with prose size,
+  and tags and task keywords to Caps while keeping emphasized text
+  inside tables and blocks Monospace.  Disabling restores only the
+  current buffer.
 - ~mbtype-refresh~: apply updated options, prose buffer heights, and
-  frame scope while ~mbtype-mode~ is enabled.
+  frame scope while ~mbtype-mode~ is enabled, then run
+  ~mbtype-after-refresh-hook~.
 - ~mbtype-describe-at-point~: open a ~*MBType*~ help buffer showing
   mode and prose status, the active category and style, actual font at
   point, script, isolated glyph advance, requested Han priority,
@@ -130,8 +139,8 @@ fallback list for that category.
   ~mbtype-korean-sans-fallbacks~ (default ~'("NanumSquare Neo")~).
 - Serif: ~mbtype-serif-font~ (default ~"Equity A"~),
   ~mbtype-chinese-serif-font~ (default ~寒蝉锦书宋Text~ Regular,
-  ~寒蝉锦书宋~ Bold, upright ~Kai~ emphasis with ~LXGW WenKai GB~ and
-  ~LXGW WenKai~ fallbacks), ~mbtype-chinese-serif-fallbacks~ (default
+  ~寒蝉锦书宋~ Bold, upright ~ChillKai~ emphasis with ~LXGW WenKai GB~
+  and ~LXGW WenKai~ fallbacks), ~mbtype-chinese-serif-fallbacks~ (default
   ~'("LXGW Neo ZhiSong" "LXGW WenKai GB" "LXGW WenKai")~),
   ~mbtype-japanese-serif-font~ (default ~寒蝉锦书明朝JP~ Regular/Bold,
   upright ~YuKyokasho Yoko~ Medium/Bold emphasis with ~Fusion Kai J~
@@ -173,6 +182,18 @@ fallback list for that category.
 - ~mbtype-prose-height~ (default ~nil~): optional positive relative
   height factor (such as ~1.1~) for ~mbtype-prose-mode~ buffers; inline
   ~fixed-pitch~ scales with it.
+- ~mbtype-org-prose~ (in ~mbtype-org~, default ~t~): non-nil means
+  ~mbtype-org-mode~ delegates body prose remapping to
+  ~mbtype-prose-mode~ without duplicating an already active prose mode.
+- ~mbtype-org-face-alist~ (in ~mbtype-org~): alist mapping built-in Org
+  faces to categories (~sans~ for ~org-document-title~ and
+  ~org-level-1~--~org-level-8~; ~serif~ for ~org-quote~, ~org-verse~,
+  and ~org-document-info~; ~caps~ for ~org-tag~, ~org-todo~,
+  ~org-done~, and ~org-priority~; ~monospace~ for code, blocks, tables,
+  and structure syntax), or ~nil~ to skip Org face remappings.
+- ~mbtype-after-refresh-hook~ (default ~nil~): hook run after
+  ~mbtype-refresh~ and theme rebasing so optional extensions such as
+  ~mbtype-org~ can synchronize buffer-local remappings.
 - ~mbtype-frame-predicate~ (default ~#'identity~): predicate accepting
   a graphical frame to manage.
 
