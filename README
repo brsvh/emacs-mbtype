@@ -45,6 +45,116 @@ to Nixpkgs and include ~mbtype~:
 )
 #+end_src
 
+** Usage
+
+Loading ~mbtype~ does not change any faces or fontsets.  Enable
+~mbtype-mode~ to apply Latin and CJK typography across font categories
+on eligible graphical frames; disabling it restores still-owned face
+attributes, remappings, and rescale entries while keeping later edits
+made outside MBType.
+
+#+begin_src emacs-lisp
+(require 'mbtype)
+(setopt mbtype-monospace-font "Triplicate A Code"
+        mbtype-han-font-priority '(chinese japanese korean))
+(mbtype-mode 1)
+#+end_src
+
+Changes to user options take effect after ~M-x mbtype-refresh~ or the
+next enable cycle.  Missing fonts are skipped, custom named fontsets
+are retained, private-use icon fonts are left intact, and terminal
+frames are untouched.
+
+*** Commands
+
+- ~mbtype-mode~: global minor mode managing ~default~, ~fixed-pitch~,
+  global emphasis fontset remappings, owned category faces, and owned
+  rescale entries on eligible graphical frames, including new frames
+  and theme changes.
+- ~mbtype-refresh~: apply updated options and frame scope while
+  ~mbtype-mode~ is enabled.
+- ~mbtype-describe-at-point~: open a ~*MBType*~ help buffer showing the
+  active category and style, actual font at point, script, isolated
+  glyph advance, requested Han priority, available candidates, active
+  character overrides, and recorded notices.
+
+*** Functions
+
+- ~mbtype-category-face CATEGORY &optional STYLE~: return the owned
+  MBType face symbol for ~CATEGORY~ (~monospace~, ~sans~, ~serif~, or
+  ~caps~) and ~STYLE~ (~regular~, ~bold~, ~italic~, or ~bold-italic~).
+- ~mbtype-category-fontset CATEGORY &optional STYLE FRAME~: return the
+  active MBType-owned fontset name for ~CATEGORY~ and ~STYLE~ on
+  ~FRAME~, or ~nil~ if unmanaged or not applicable.
+
+*** User options
+
+Role font options accept ~nil~ (disable), a font family string, or a
+property list with keys ~:family~, ~:weight~, ~:slant~, ~:width~,
+~:foundry~, ~:scale~, ~:fallbacks~, and optional per-style overrides
+~:regular~, ~:bold~, ~:italic~, and ~:bold-italic~.  Setting a
+language's primary option to ~nil~ disables that language and its
+fallback list for that category.
+
+- Monospace: ~mbtype-monospace-font~ (default ~"Triplicate A Code"~),
+  ~mbtype-chinese-monospace-font~ (default ~寒蝉锦书宋Text~ Regular,
+  ~寒蝉锦书宋~ Bold, upright ~LXGW WenKai Mono GB~ Regular/Medium
+  emphasis with ~LXGW WenKai Mono~ fallbacks),
+  ~mbtype-chinese-monospace-fallbacks~ (default
+  ~'("LXGW Neo ZhiSong" "LXGW WenKai Mono GB" "LXGW WenKai Mono")~),
+  ~mbtype-japanese-monospace-font~ (default ~寒蝉锦书明朝JP~
+  Regular/Bold, upright ~Klee~ Medium/SemiBold emphasis with
+  ~Fusion Kai J~ fallback), ~mbtype-japanese-monospace-fallbacks~
+  (default ~'("GenYoMin2 JP" "Fusion Kai J")~),
+  ~mbtype-korean-monospace-font~ (default ~KoPubBatang~ Medium/Bold,
+  upright ~LXGW WenKai Mono KR~ Regular/Medium emphasis), and
+  ~mbtype-korean-monospace-fallbacks~ (default
+  ~'("MaruBuri" "LXGW WenKai Mono KR")~).
+- Sans: ~mbtype-sans-font~ (default ~Concourse 4~ with ~semi-bold~ for
+  bold styles), ~mbtype-chinese-sans-font~ (default ~LXGW 975 Hei SC~
+  Regular/Bold, upright ~ChillRoundF~ Regular/Bold emphasis),
+  ~mbtype-chinese-sans-fallbacks~ (default
+  ~'("LXGW Neo XiHei Screen")~), ~mbtype-japanese-sans-font~ (default
+  ~GenKiGothic2 JP~ Regular/Bold, upright ~GenSenRounded2 JP~
+  Regular/Bold emphasis), ~mbtype-japanese-sans-fallbacks~ (default
+  ~'("GenYoGothic2 JP")~), ~mbtype-korean-sans-font~ (default
+  ~KoPubDotum~ Medium/Bold, upright ~조선굴림체~ emphasis), and
+  ~mbtype-korean-sans-fallbacks~ (default ~'("NanumSquare Neo")~).
+- Serif: ~mbtype-serif-font~ (default ~"Equity A"~),
+  ~mbtype-chinese-serif-font~ (default ~寒蝉锦书宋Text~ Regular,
+  ~寒蝉锦书宋~ Bold, upright ~Kai~ emphasis with ~LXGW WenKai GB~ and
+  ~LXGW WenKai~ fallbacks), ~mbtype-chinese-serif-fallbacks~ (default
+  ~'("LXGW Neo ZhiSong" "LXGW WenKai GB" "LXGW WenKai")~),
+  ~mbtype-japanese-serif-font~ (default ~寒蝉锦书明朝JP~ Regular/Bold,
+  upright ~YuKyokasho Yoko~ Medium/Bold emphasis with ~Fusion Kai J~
+  fallback), ~mbtype-japanese-serif-fallbacks~ (default
+  ~'("GenYoMin2 JP" "Fusion Kai J")~), ~mbtype-korean-serif-font~
+  (default ~KoPubBatang~ Medium/Bold, upright ~조선궁서체~ emphasis),
+  and ~mbtype-korean-serif-fallbacks~ (default ~'("MaruBuri")~).
+- Caps: ~mbtype-caps-font~ (default ~Triplicate A Code Caps~, upright),
+  ~mbtype-chinese-caps-font~ (default upright ~寒蝉锦书宋Text~ Regular
+  and ~寒蝉锦书宋~ Bold), ~mbtype-chinese-caps-fallbacks~ (default
+  ~'("LXGW Neo ZhiSong")~), ~mbtype-japanese-caps-font~ (default
+  upright ~寒蝉锦书明朝JP~ Regular/Bold),
+  ~mbtype-japanese-caps-fallbacks~ (default ~'("GenYoMin2 JP")~),
+  ~mbtype-korean-caps-font~ (default upright ~KoPubBatang~
+  Medium/Bold), and ~mbtype-korean-caps-fallbacks~ (default
+  ~'("MaruBuri")~).
+- Symbols, Emoji, and overrides: ~mbtype-symbols-font~,
+  ~mbtype-symbols-fallbacks~, ~mbtype-emoji-font~,
+  ~mbtype-emoji-fallbacks~, and ~mbtype-character-overrides~ (all
+  default ~nil~).  ~mbtype-character-overrides~ maps each character,
+  ~(FROM . TO)~ range, or script symbol to a font spec or ordered list
+  of specs applied after category CJK, Symbols, and Emoji mappings.
+- ~mbtype-han-font-priority~ (default ~'(chinese japanese korean)~):
+  ordered list of distinct symbols from ~chinese~, ~japanese~, and
+  ~korean~ controlling shared ~han~ and East Asian punctuation.
+  Setting it to ~nil~ leaves shared ranges to Emacs's native font
+  selection while keeping ~kana~, ~hangul~, and ~bopomofo~ on their
+  configured fonts.
+- ~mbtype-frame-predicate~ (default ~#'identity~): predicate accepting
+  a graphical frame to manage.
+
 ** License
 
 This project is licensed under GPL version 3 or later; see ~COPYING~.  This README is
