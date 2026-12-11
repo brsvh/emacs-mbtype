@@ -14,6 +14,7 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'face-remap)
 
 (defun mbtype-test--attributes (frame)
   "Return the managed faces' attributes on FRAME."
@@ -57,30 +58,88 @@
                        (getenv "MBTYPE_TEST_DISPLAY")))
      (let* ((mbtype-mode nil)
             (mbtype--frames (make-hash-table :test #'eq))
+            (mbtype--rescale-entries nil)
+            (mbtype--rescale-specs nil)
+            (mbtype--remapping-installed nil)
             (mbtype-monospace-font "DejaVu Sans Mono")
             (mbtype-chinese-monospace-font "TsangerXuanSan02 W03")
             (mbtype-chinese-monospace-fallbacks
              '("LXGW Neo ZhiSong" "LXGW WenKai Mono"))
+            (mbtype-japanese-monospace-font nil)
+            (mbtype-japanese-monospace-fallbacks nil)
+            (mbtype-korean-monospace-font nil)
+            (mbtype-korean-monospace-fallbacks nil)
+            (mbtype-sans-font nil)
+            (mbtype-chinese-sans-font nil)
+            (mbtype-chinese-sans-fallbacks nil)
+            (mbtype-japanese-sans-font nil)
+            (mbtype-japanese-sans-fallbacks nil)
+            (mbtype-korean-sans-font nil)
+            (mbtype-korean-sans-fallbacks nil)
+            (mbtype-serif-font nil)
+            (mbtype-chinese-serif-font nil)
+            (mbtype-chinese-serif-fallbacks nil)
+            (mbtype-japanese-serif-font nil)
+            (mbtype-japanese-serif-fallbacks nil)
+            (mbtype-korean-serif-font nil)
+            (mbtype-korean-serif-fallbacks nil)
+            (mbtype-caps-font nil)
+            (mbtype-chinese-caps-font nil)
+            (mbtype-chinese-caps-fallbacks nil)
+            (mbtype-japanese-caps-font nil)
+            (mbtype-japanese-caps-fallbacks nil)
+            (mbtype-korean-caps-font nil)
+            (mbtype-korean-caps-fallbacks nil)
+            (mbtype-symbols-font nil)
+            (mbtype-symbols-fallbacks nil)
+            (mbtype-emoji-font nil)
+            (mbtype-emoji-fallbacks nil)
+            (mbtype-character-overrides nil)
+            (mbtype-han-font-priority '(chinese japanese korean))
             (mbtype-frame-predicate
              (lambda (frame) (frame-parameter frame 'mbtype-test)))
+            (saved-rescales (copy-sequence face-font-rescale-alist))
+            (saved-remaps
+             (copy-tree (default-value 'face-remapping-alist)))
             (frame (mbtype-test--make-frame)))
        (unwind-protect
            (with-selected-frame frame
              ,@body)
          (unwind-protect
              (mbtype-mode -1)
+           (setq face-font-rescale-alist saved-rescales)
+           (setq-default face-remapping-alist saved-remaps)
+           (clear-face-cache)
            (dolist (candidate (frame-list))
              (when (frame-parameter candidate 'mbtype-test)
                (delete-frame candidate t))))))))
 
-(defun mbtype-test--family-at (text)
-  "Return the actual font family displaying TEXT's first character."
+(defun mbtype-test--font-at (text &optional face)
+  "Return the realized font for TEXT's first character under FACE."
   (with-temp-buffer
     (set-window-buffer (selected-window) (current-buffer))
-    (insert text)
+    (insert (if face (propertize text 'face face) text))
     (goto-char (point-min))
     (redisplay t)
-    (font-get (font-at (point) (selected-window)) :family)))
+    (font-at (point) (selected-window))))
+
+(defun mbtype-test--family-at (text &optional face)
+  "Return the actual font family displaying TEXT's first character."
+  (font-get (mbtype-test--font-at text face) :family))
+
+(defun mbtype-test--first-font (frame families)
+  "Return the first family name from FAMILIES installed on FRAME."
+  (cl-find-if (lambda (family)
+                (list-fonts (font-spec :family family) frame 1))
+              families))
+
+(defun mbtype-test--composition-glyph (pos)
+  "Return (FAMILY . GLYPH-CODE) for the composition at POS, or nil."
+  (when-let* ((composition (find-composition pos nil nil t))
+              (gstring (copy-tree (nth 2 composition) t))
+              (header (aref gstring 0))
+              (glyph (aref gstring 2)))
+    (cons (font-get (aref header 0) :family) (aref glyph 3))))
 
 (ert-deftest mbtype-load-is-passive ()
   (should (equal mbtype-test--load-effects
@@ -104,12 +163,35 @@
                          (mbtype-test--attributes (selected-frame)))))
       (mbtype-mode -1))))
 
+(ert-deftest mbtype-default-options-are-valid ()
+  (should-not (mbtype--validate-options)))
+
 (ert-deftest mbtype-invalid-configuration-does-not-activate ()
   (let ((mbtype-monospace-font 17))
     (should-error (mbtype-mode 1) :type 'user-error)
     (should-not mbtype-mode)
     (should-not (advice-member-p #'mbtype--around-theme
-                                 'enable-theme))))
+                                 'enable-theme)))
+  (dolist (priority (list '(han) '(chinese chinese) 'chinese))
+    (let ((mbtype-han-font-priority priority))
+      (should-error (mbtype-mode 1) :type 'user-error)
+      (should-not mbtype-mode)))
+  (dolist (spec (list '(:unknown "DejaVu Sans")
+                      '(:family "DejaVu Sans" :scale 0)
+                      '(:family "DejaVu Sans" :weight "bold")
+                      '(:weight bold)))
+    (let ((mbtype-serif-font spec))
+      (should-error (mbtype-mode 1) :type 'user-error)
+      (should-not mbtype-mode)))
+  (let ((mbtype-character-overrides '(("a" . "DejaVu Sans"))))
+    (should-error (mbtype-mode 1) :type 'user-error)
+    (should-not mbtype-mode))
+  (let ((mbtype-japanese-monospace-font ""))
+    (should-error (mbtype-mode 1) :type 'user-error)
+    (should-not mbtype-mode))
+  (let ((mbtype-korean-monospace-fallbacks '(12)))
+    (should-error (mbtype-mode 1) :type 'user-error)
+    (should-not mbtype-mode)))
 
 (ert-deftest mbtype-applies-and-restores-fonts ()
   (mbtype-test--with-frame
@@ -334,20 +416,333 @@
       (mbtype-refresh)
       (should (equal before (mbtype-test--attributes frame))))))
 
+(ert-deftest mbtype-cjk-scripts-and-han-priority ()
+  (mbtype-test--with-frame
+    (let ((japanese (mbtype-test--first-font
+                     frame '("Harano Aji Mincho" "IPAexMincho")))
+          (korean (mbtype-test--first-font
+                   frame '("UnBatang" "Baekmuk Batang"))))
+      (skip-unless (and japanese korean))
+      (let ((jp-sym (intern japanese))
+            (ko-sym (intern korean)))
+        (setq mbtype-japanese-monospace-font japanese
+              mbtype-korean-monospace-font korean
+              mbtype-han-font-priority '(chinese japanese korean))
+        (mbtype-mode 1)
+        (should (eq (mbtype-test--family-at "骨") 'TsangerXuanSan02))
+        (should (eq (mbtype-test--family-at "、") 'TsangerXuanSan02))
+        (should (eq (mbtype-test--family-at "ㄅ") 'TsangerXuanSan02))
+        (should (eq (mbtype-test--family-at "あ") jp-sym))
+        (should (eq (mbtype-test--family-at "한") ko-sym))
+        (setq mbtype-han-font-priority '(japanese chinese korean))
+        (mbtype-refresh)
+        (should (eq (mbtype-test--family-at "骨") jp-sym))
+        (should (eq (mbtype-test--family-at "、") jp-sym))
+        (should (eq (mbtype-test--family-at "ㄅ") 'TsangerXuanSan02))
+        (should (eq (mbtype-test--family-at "あ") jp-sym))
+        (should (eq (mbtype-test--family-at "한") ko-sym))
+        (setq mbtype-han-font-priority '(korean chinese))
+        (mbtype-refresh)
+        (should (eq (mbtype-test--family-at "骨") ko-sym))
+        (should (eq (mbtype-test--family-at "あ") jp-sym))
+        (setq mbtype-japanese-monospace-font "MBType Missing Japanese"
+              mbtype-han-font-priority '(japanese chinese))
+        (mbtype-refresh)
+        (should (eq (mbtype-test--family-at "骨")
+                    'TsangerXuanSan02))))))
+
+(ert-deftest mbtype-han-priority-missing-glyph-fallback ()
+  (mbtype-test--with-frame
+    (let ((japanese (mbtype-test--first-font
+                     frame '("IPAexMincho" "Harano Aji Mincho"))))
+      (skip-unless japanese)
+      (let ((native-family (mbtype-test--family-at "辻"))
+            (jp-sym (intern japanese)))
+        (setq mbtype-chinese-monospace-fallbacks nil
+              mbtype-japanese-monospace-font japanese
+              mbtype-han-font-priority '(chinese japanese))
+        (mbtype-mode 1)
+        (should (eq (mbtype-test--family-at "中") 'TsangerXuanSan02))
+        (should (eq (mbtype-test--family-at "辻") jp-sym))
+        (setq mbtype-han-font-priority '(chinese))
+        (mbtype-refresh)
+        (should (eq (mbtype-test--family-at "中") 'TsangerXuanSan02))
+        (should (eq (mbtype-test--family-at "辻") native-family))))))
+
+(ert-deftest mbtype-nil-han-priority-restores-native-shared ()
+  (mbtype-test--with-frame
+    (let ((japanese (mbtype-test--first-font
+                     frame '("Harano Aji Mincho" "IPAexMincho")))
+          (korean (mbtype-test--first-font
+                   frame '("UnBatang" "Baekmuk Batang"))))
+      (skip-unless (and japanese korean))
+      (let ((before (mbtype-test--attributes frame))
+            (native-han (mbtype-test--family-at "骨"))
+            (jp-sym (intern japanese))
+            (ko-sym (intern korean)))
+        (setq mbtype-japanese-monospace-font japanese
+              mbtype-korean-monospace-font korean
+              mbtype-han-font-priority '(japanese chinese korean))
+        (mbtype-mode 1)
+        (should (eq (mbtype-test--family-at "骨") jp-sym))
+        (setq mbtype-han-font-priority nil)
+        (mbtype-refresh)
+        (should (eq (mbtype-test--family-at "骨") native-han))
+        (should (eq (mbtype-test--family-at "ㄅ") 'TsangerXuanSan02))
+        (should (eq (mbtype-test--family-at "あ") jp-sym))
+        (should (eq (mbtype-test--family-at "한") ko-sym))
+        (mbtype-mode -1)
+        (should (equal before (mbtype-test--attributes frame)))))))
+
+(ert-deftest mbtype-variation-sequences-refresh ()
+  (mbtype-test--with-frame
+    (skip-unless (and (list-fonts
+                       (font-spec :family "Harano Aji Mincho")
+                       frame 1)
+                      (list-fonts
+                       (font-spec :family "IPAexMincho")
+                       frame 1)))
+    (let ((sample "\u845b\U000e0100 \u845b\U000e0101"))
+      (setq mbtype-chinese-monospace-font nil
+            mbtype-japanese-monospace-font "Harano Aji Mincho"
+            mbtype-han-font-priority '(japanese))
+      (mbtype-mode 1)
+      (with-temp-buffer
+        (set-window-buffer (selected-window) (current-buffer))
+        (insert sample)
+        (redisplay t)
+        (should (equal (buffer-string) sample))
+        (let ((h1 (mbtype-test--composition-glyph (point-min)))
+              (h2 (mbtype-test--composition-glyph (+ (point-min) 3))))
+          (should (eq (car h1) 'Harano\ Aji\ Mincho))
+          (should (eq (car h2) 'Harano\ Aji\ Mincho))
+          (should-not (= (cdr h1) (cdr h2)))
+          (setq mbtype-japanese-monospace-font "IPAexMincho")
+          (mbtype-refresh)
+          (redisplay t)
+          (should (equal (buffer-string) sample))
+          (let ((i1 (mbtype-test--composition-glyph (point-min)))
+                (i2 (mbtype-test--composition-glyph
+                     (+ (point-min) 3))))
+            (should (eq (car i1) 'IPAexMincho))
+            (should (eq (car i2) 'IPAexMincho))
+            (should-not (= (cdr i1) (cdr i2))))
+          (setq mbtype-japanese-monospace-font "Harano Aji Mincho")
+          (mbtype-refresh)
+          (redisplay t)
+          (should (equal (mbtype-test--composition-glyph (point-min))
+                         h1))
+          (should (equal (mbtype-test--composition-glyph
+                          (+ (point-min) 3))
+                         h2)))))))
+
+(ert-deftest mbtype-four-styles-and-upright-cjk-emphasis ()
+  (mbtype-test--with-frame
+    (skip-unless (list-fonts
+                  (font-spec :family "LXGW WenKai Mono"
+                             :weight 'medium
+                             :slant 'normal)
+                  frame 1))
+    (let ((before-remaps (copy-tree
+                          (default-value 'face-remapping-alist)))
+          (native-it (mbtype-test--family-at "中" 'italic)))
+      (setq mbtype-chinese-monospace-font
+            '( :family "TsangerXuanSan02 W03"
+               :italic ( :family "LXGW WenKai Mono"
+                         :slant normal)
+               :bold-italic ( :family "LXGW WenKai Mono"
+                              :weight medium
+                              :slant normal)))
+      (mbtype-mode 1)
+      (let ((lat-reg (mbtype-test--font-at "A"))
+            (lat-bold (mbtype-test--font-at "A" 'bold))
+            (lat-it (mbtype-test--font-at "A" 'italic))
+            (lat-bi (mbtype-test--font-at "A" 'bold-italic))
+            (cjk-reg (mbtype-test--font-at "中"))
+            (cjk-it (mbtype-test--font-at "中" 'italic))
+            (cjk-bi (mbtype-test--font-at "中" 'bold-italic)))
+        (should (eq (font-get lat-reg :family) 'DejaVu\ Sans\ Mono))
+        (should (eq (font-get lat-bold :weight) 'bold))
+        (should (memq (font-get lat-it :slant) '(italic oblique)))
+        (should (eq (font-get lat-bi :weight) 'bold))
+        (should (memq (font-get lat-bi :slant) '(italic oblique)))
+        (should (eq (font-get cjk-reg :family) 'TsangerXuanSan02))
+        (should (eq (font-get cjk-it :family) 'LXGW\ WenKai\ Mono))
+        (should (eq (font-get cjk-it :slant) 'normal))
+        (should (eq (font-get cjk-bi :family) 'LXGW\ WenKai\ Mono))
+        (should (eq (font-get cjk-bi :weight) 'medium))
+        (should (eq (font-get cjk-bi :slant) 'normal)))
+      (mbtype-mode -1)
+      (should (equal before-remaps
+                     (default-value 'face-remapping-alist)))
+      (should (eq (mbtype-test--family-at "中" 'italic) native-it)))))
+
+(ert-deftest mbtype-categories-and-emphasized-monospace-in-prose ()
+  (mbtype-test--with-frame
+    (skip-unless (and (list-fonts
+                       (font-spec :family "Harano Aji Mincho")
+                       frame 1)
+                      (list-fonts
+                       (font-spec :family "LXGW WenKai"
+                                  :weight 'medium
+                                  :slant 'normal)
+                       frame 1)
+                      (list-fonts
+                       (font-spec :family "LXGW WenKai Mono"
+                                  :slant 'normal)
+                       frame 1)))
+    (setq mbtype-chinese-monospace-font
+          '( :family "TsangerXuanSan02 W03"
+             :italic ( :family "LXGW WenKai Mono"
+                       :slant normal))
+          mbtype-serif-font "DejaVu Serif"
+          mbtype-chinese-serif-font
+          '( :family "Harano Aji Mincho"
+             :italic ( :family "LXGW WenKai"
+                       :slant normal)
+             :bold-italic ( :family "LXGW WenKai"
+                            :weight medium
+                            :slant normal))
+          mbtype-sans-font "DejaVu Sans"
+          mbtype-caps-font '( :family "DejaVu Sans"
+                              :slant normal))
+    (mbtype-mode 1)
+    (should (stringp (mbtype-category-fontset 'serif 'italic frame)))
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (face-remap-add-relative
+       'default (mbtype-category-face 'serif 'regular))
+      (face-remap-add-relative
+       'italic (mbtype-category-face 'serif 'italic))
+      (face-remap-add-relative
+       'bold-italic (mbtype-category-face 'serif 'bold-italic))
+      (insert "A中"
+              (propertize "A中" 'face 'italic)
+              (propertize "A中" 'face 'bold-italic)
+              (propertize "A中" 'face
+                          (mbtype-category-face 'monospace 'italic))
+              (propertize "A" 'face
+                          (mbtype-category-face 'sans 'bold))
+              (propertize "A" 'face
+                          (mbtype-category-face 'caps 'italic)))
+      (redisplay t)
+      (should (eq (font-get (font-at 1 (selected-window)) :family)
+                  'DejaVu\ Serif))
+      (should (eq (font-get (font-at 2 (selected-window)) :family)
+                  'Harano\ Aji\ Mincho))
+      (should (eq (font-get (font-at 3 (selected-window)) :slant)
+                  'italic))
+      (should (eq (font-get (font-at 4 (selected-window)) :family)
+                  'LXGW\ WenKai))
+      (should (eq (font-get (font-at 4 (selected-window)) :slant)
+                  'normal))
+      (should (eq (font-get (font-at 6 (selected-window)) :family)
+                  'LXGW\ WenKai))
+      (should (eq (font-get (font-at 6 (selected-window)) :weight)
+                  'medium))
+      (should (eq (font-get (font-at 7 (selected-window)) :family)
+                  'DejaVu\ Sans\ Mono))
+      (should (memq (font-get (font-at 7 (selected-window)) :slant)
+                    '(italic oblique)))
+      (should (eq (font-get (font-at 8 (selected-window)) :family)
+                  'LXGW\ WenKai\ Mono))
+      (should (eq (font-get (font-at 8 (selected-window)) :slant)
+                  'normal))
+      (should (eq (font-get (font-at 9 (selected-window)) :family)
+                  'DejaVu\ Sans))
+      (should (eq (font-get (font-at 9 (selected-window)) :weight)
+                  'bold))
+      (should (eq (font-get (font-at 10 (selected-window)) :slant)
+                  'normal)))
+    (mbtype-mode -1)
+    (should-not (mbtype-category-fontset 'serif 'italic frame))))
+
+(ert-deftest mbtype-scaling-preserves-user-rescales ()
+  (mbtype-test--with-frame
+    (let ((sentinel (cons "MBType-User-Sentinel" 1.5)))
+      (push sentinel face-font-rescale-alist)
+      (mbtype-mode 1)
+      (let ((base-size (font-get (mbtype-test--font-at "中") :size)))
+        (setq mbtype-chinese-monospace-font
+              '( :family "TsangerXuanSan02 W03"
+                 :scale 1.25))
+        (mbtype-refresh)
+        (should (> (font-get (mbtype-test--font-at "中") :size)
+                   base-size))
+        (should (memq sentinel face-font-rescale-alist))
+        (mbtype-mode -1)
+        (should (memq sentinel face-font-rescale-alist))
+        (should-not mbtype--rescale-entries)))))
+
+(ert-deftest mbtype-symbols-emoji-overrides-and-protected-icons ()
+  (mbtype-test--with-frame
+    (let ((emoji (mbtype-test--first-font
+                  frame '("Noto Color Emoji" "Twemoji Mozilla")))
+          (icon (mbtype-test--first-font
+                 frame '("Symbols Nerd Font Mono"
+                         "Symbols Nerd Font"))))
+      (skip-unless (and emoji icon
+                        (list-fonts
+                         (font-spec :family "LXGW WenKai") frame 1)))
+      (setq mbtype-symbols-font "DejaVu Sans"
+            mbtype-emoji-font emoji
+            mbtype-character-overrides
+            '((#x9aa8 . "LXGW WenKai")))
+      (mbtype-mode 1)
+      (with-temp-buffer
+        (set-window-buffer (selected-window) (current-buffer))
+        (insert "中骨👨‍👩‍👧‍👦👍🏽"
+                (propertize "\ue0a0" 'face (list :family icon)))
+        (redisplay t)
+        (should (eq (font-get (font-at 1 (selected-window)) :family)
+                    'TsangerXuanSan02))
+        (should (eq (font-get (font-at 2 (selected-window)) :family)
+                    'LXGW\ WenKai))
+        (should (eq (font-get (font-at 3 (selected-window)) :family)
+                    (intern emoji)))
+        (let ((zwj (find-composition 3 nil nil t))
+              (tone (find-composition 10 nil nil t)))
+          (should (equal (list (nth 0 zwj) (nth 1 zwj)) '(3 10)))
+          (should (equal (list (nth 0 tone) (nth 1 tone)) '(10 12))))
+        (should (eq (font-get (font-at 12 (selected-window)) :family)
+                    (intern icon)))))))
+
 (ert-deftest mbtype-diagnostics-report-the-actual-font ()
   (mbtype-test--with-frame
+    (skip-unless (list-fonts
+                  (font-spec :family "LXGW WenKai") frame 1))
+    (setq mbtype-character-overrides '((#x9aa8 . "LXGW WenKai")))
     (mbtype-mode 1)
     (unwind-protect
         (with-temp-buffer
           (set-window-buffer (selected-window) (current-buffer))
-          (insert "中文")
+          (insert "中文骨")
           (goto-char (point-min))
           (mbtype-describe-at-point)
           (with-current-buffer "*MBType*"
-            (should (string-match-p ":family: TsangerXuanSan02"
-                                    (buffer-string)))
-            (should (string-match-p "U\\+4E2D"
-                                    (buffer-string)))))
+            (let ((text (buffer-string)))
+              (should (string-match-p
+                       "Category: monospace; style: regular"
+                       text))
+              (should (string-match-p ":family: TsangerXuanSan02"
+                                      text))
+              (should (string-match-p "U\\+4E2D" text))
+              (should (string-match-p "script: han" text))
+              (should (string-match-p
+                       "Han priority: (chinese japanese korean)"
+                       text))
+              (should (string-match-p
+                       "Available shared Han candidates:"
+                       text))
+              (should (string-match-p "Japanese choice:" text))
+              (should (string-match-p "Korean choice:" text))))
+          (goto-char 3)
+          (mbtype-describe-at-point)
+          (with-current-buffer "*MBType*"
+            (let ((text (buffer-string)))
+              (should (string-match-p "Matches override primary"
+                                      text))
+              (should (string-match-p "Character override:" text)))))
       (when (get-buffer "*MBType*")
         (kill-buffer "*MBType*")))))
 
