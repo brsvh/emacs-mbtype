@@ -34,6 +34,7 @@
   (list (equal mbtype-test--before-load
                (mbtype-test--attributes (selected-frame)))
         mbtype-mode
+        (memq #'mbtype--after-load after-load-functions)
         (memq #'mbtype--new-frame after-make-frame-functions)
         (memq #'mbtype--delete-frame delete-frame-functions)
         (advice-member-p #'mbtype--around-theme 'enable-theme)
@@ -96,6 +97,8 @@
             (mbtype-emoji-fallbacks nil)
             (mbtype-character-overrides nil)
             (mbtype-han-font-priority '(chinese japanese korean))
+            (mbtype-ui-face-alist nil)
+            (mbtype-prose-height nil)
             (mbtype-frame-predicate
              (lambda (frame) (frame-parameter frame 'mbtype-test)))
             (saved-rescales (copy-sequence face-font-rescale-alist))
@@ -143,7 +146,7 @@
 
 (ert-deftest mbtype-load-is-passive ()
   (should (equal mbtype-test--load-effects
-                 '(t nil nil nil nil nil))))
+                 '(t nil nil nil nil nil nil))))
 
 (ert-deftest mbtype-disabled-refresh-is-passive ()
   (let ((before (mbtype-test--attributes (selected-frame))))
@@ -191,7 +194,17 @@
     (should-not mbtype-mode))
   (let ((mbtype-korean-monospace-fallbacks '(12)))
     (should-error (mbtype-mode 1) :type 'user-error)
-    (should-not mbtype-mode)))
+    (should-not mbtype-mode))
+  (let ((mbtype-ui-face-alist '((mode-line . unknown))))
+    (should-error (mbtype-mode 1) :type 'user-error)
+    (should-not mbtype-mode))
+  (dolist (height (list 0 -1 "tall"))
+    (let ((mbtype-prose-height height))
+      (should-error (mbtype-mode 1) :type 'user-error)
+      (should-not mbtype-mode)
+      (with-temp-buffer
+        (should-error (mbtype-prose-mode 1) :type 'user-error)
+        (should-not mbtype-prose-mode)))))
 
 (ert-deftest mbtype-applies-and-restores-fonts ()
   (mbtype-test--with-frame
@@ -745,6 +758,229 @@
               (should (string-match-p "Character override:" text)))))
       (when (get-buffer "*MBType*")
         (kill-buffer "*MBType*")))))
+
+(ert-deftest mbtype-ui-faces-map-preserve-and-restore ()
+  (mbtype-test--with-frame
+    (require 'outline)
+    (require 'info)
+    (require 'tab-bar)
+    (require 'tab-line)
+    (skip-unless (and (list-fonts (font-spec :family "DejaVu Sans")
+                                  frame 1)
+                      (list-fonts (font-spec :family "DejaVu Serif")
+                                  frame 1)
+                      (list-fonts (font-spec :family "LXGW WenKai")
+                                  frame 1)))
+    (setq mbtype-sans-font "DejaVu Sans"
+          mbtype-serif-font "DejaVu Serif"
+          mbtype-chinese-serif-font "LXGW WenKai"
+          mbtype-caps-font '( :family "DejaVu Sans Mono"
+                              :slant normal)
+          mbtype-ui-face-alist
+          '((variable-pitch . serif)
+            (header-line . monospace)
+            (tab-line . monospace)
+            (tab-bar . monospace)
+            (mode-line . caps)
+            (mode-line-active . caps)
+            (mode-line-inactive . caps)
+            (mode-line-buffer-id . caps)
+            (minibuffer-prompt . caps)
+            (completions-group-title . caps)
+            (outline-1 . sans)
+            (info-title-1 . sans)
+            (info-title-2 . sans)
+            (info-title-3 . sans)
+            (info-title-4 . sans)))
+    (let ((vp-fam (face-attribute 'variable-pitch :family frame nil))
+          (vp-inh (face-attribute 'variable-pitch :inherit frame nil))
+          (vp-fs (face-attribute 'variable-pitch :fontset frame nil))
+          (ml-inh (face-attribute 'mode-line :inherit frame nil))
+          (hl-inh (face-attribute 'header-line :inherit frame nil))
+          (cg-sl (face-attribute 'completions-group-title
+                                 :slant frame nil))
+          (cg-fg (face-attribute 'completions-group-title
+                                 :foreground frame t))
+          (it1-sz (font-get (mbtype-test--font-at "A" 'info-title-1)
+                            :size))
+          (it4-sz (font-get (mbtype-test--font-at "A" 'info-title-4)
+                            :size)))
+      (mbtype-mode 1)
+      (should (eq (mbtype-test--family-at "A" 'variable-pitch)
+                  'DejaVu\ Serif))
+      (should (eq (mbtype-test--family-at "中" 'variable-pitch)
+                  'LXGW\ WenKai))
+      (should (eq (face-attribute 'variable-pitch :fontset frame nil)
+                  vp-fs))
+      (should (eq (mbtype-test--family-at "A" 'header-line)
+                  'DejaVu\ Sans\ Mono))
+      (should (eq (mbtype-test--family-at "A" 'tab-line)
+                  'DejaVu\ Sans\ Mono))
+      (should (eq (mbtype-test--family-at "A" 'tab-bar)
+                  'DejaVu\ Sans\ Mono))
+      (should (eq (mbtype-test--family-at "A" 'mode-line)
+                  'DejaVu\ Sans\ Mono))
+      (should (eq (mbtype-test--family-at "A" 'minibuffer-prompt)
+                  'DejaVu\ Sans\ Mono))
+      (should (eq (font-get (mbtype-test--font-at
+                             "A" 'completions-group-title) :slant)
+                  'normal))
+      (should (equal (face-attribute 'completions-group-title
+                                     :foreground frame t)
+                     cg-fg))
+      (should (eq (mbtype-test--family-at "A" 'outline-1)
+                  'DejaVu\ Sans))
+      (should (eq (mbtype-test--family-at "A" 'info-title-1)
+                  'DejaVu\ Sans))
+      (should (> (font-get (mbtype-test--font-at "A" 'info-title-1)
+                           :size)
+                 (font-get (mbtype-test--font-at "A" 'info-title-4)
+                           :size)))
+      (should (= (font-get (mbtype-test--font-at "A" 'info-title-1)
+                           :size)
+                 it1-sz))
+      (should (= (font-get (mbtype-test--font-at "A" 'info-title-4)
+                           :size)
+                 it4-sz))
+      (set-face-attribute 'variable-pitch frame :family "DejaVu Sans")
+      (mbtype-refresh)
+      (should (equal (face-attribute 'variable-pitch :family frame)
+                     "DejaVu Sans"))
+      (mbtype-mode -1)
+      (should-not (memq #'mbtype--after-load after-load-functions))
+      (should (equal (face-attribute 'variable-pitch :family frame)
+                     "DejaVu Sans"))
+      (should (equal (face-attribute 'variable-pitch :inherit
+                                     frame nil)
+                     vp-inh))
+      (should (equal (face-attribute 'mode-line :inherit frame nil)
+                     ml-inh))
+      (should (equal (face-attribute 'header-line :inherit frame nil)
+                     hl-inh))
+      (should (equal (face-attribute 'completions-group-title
+                                     :slant frame nil)
+                     cg-sl))
+      (set-face-attribute 'variable-pitch frame :family vp-fam))))
+
+(ert-deftest mbtype-ui-faces-delayed-load ()
+  (mbtype-test--with-frame
+    (skip-unless (list-fonts (font-spec :family "DejaVu Sans")
+                             frame 1))
+    (let* ((face (intern (format "mbtype-test-late-face-%d"
+                                 (random 1000000))))
+           (file (make-temp-file "mbtype-late-" nil ".el")))
+      (unwind-protect
+          (progn
+            (with-temp-file file
+              (insert (format "(defface %s '((t :weight bold)) %S)\n"
+                              face "t")))
+            (setq mbtype-sans-font "DejaVu Sans"
+                  mbtype-ui-face-alist (list (cons face 'sans)))
+            (mbtype-mode 1)
+            (should-not (facep face))
+            (load file nil t)
+            (should (facep face))
+            (should (eq (mbtype-test--family-at "A" face)
+                        'DejaVu\ Sans))
+            (mbtype-mode -1)
+            (should (eq (face-attribute face :inherit frame nil)
+                        'unspecified)))
+        (when (file-exists-p file)
+          (delete-file file))))))
+
+(ert-deftest mbtype-prose-mode-coexists-and-scales-inline-code ()
+  (mbtype-test--with-frame
+    (require 'outline)
+    (skip-unless (and (list-fonts (font-spec :family "DejaVu Sans")
+                                  frame 1)
+                      (list-fonts (font-spec :family "DejaVu Serif")
+                                  frame 1)
+                      (list-fonts (font-spec :family "LXGW WenKai")
+                                  frame 1)
+                      (list-fonts (font-spec
+                                   :family "Harano Aji Mincho")
+                                  frame 1)))
+    (setq mbtype-sans-font "DejaVu Sans"
+          mbtype-serif-font "DejaVu Serif"
+          mbtype-chinese-serif-font
+          '( :family "Harano Aji Mincho"
+             :italic ( :family "LXGW WenKai"
+                       :slant normal)
+             :bold-italic ( :family "LXGW WenKai"
+                            :weight medium
+                            :slant normal))
+          mbtype-ui-face-alist '((variable-pitch . serif)
+                                 (outline-1 . sans))
+          mbtype-prose-height 1.25)
+    (let ((code-buf (generate-new-buffer " *mbtype-code*"))
+          (prose-buf (generate-new-buffer " *mbtype-prose*")))
+      (unwind-protect
+          (progn
+            ;; Safe before mbtype-mode is enabled.
+            (with-current-buffer prose-buf
+              (mbtype-prose-mode 1)
+              (should mbtype-prose-mode))
+            (mbtype-mode 1)
+            (with-current-buffer code-buf
+              (insert "A中")
+              (set-window-buffer (selected-window) code-buf)
+              (redisplay t))
+            (let* ((code-lat (with-current-buffer code-buf
+                               (font-at 1 (selected-window))))
+                   (code-sz (font-get code-lat :size)))
+              (should (eq (font-get code-lat :family)
+                          'DejaVu\ Sans\ Mono))
+              (with-current-buffer prose-buf
+                (insert "A中"
+                        (propertize "A中" 'face 'italic)
+                        (propertize "code" 'face 'fixed-pitch)
+                        (propertize "Head" 'face 'outline-1))
+                (set-window-buffer (selected-window) prose-buf)
+                (redisplay t)
+                (let ((p-lat (font-at 1 (selected-window)))
+                      (p-han (font-at 2 (selected-window)))
+                      (p-it-lat (font-at 3 (selected-window)))
+                      (p-it-han (font-at 4 (selected-window)))
+                      (p-code (font-at 5 (selected-window)))
+                      (p-head (font-at 9 (selected-window))))
+                  (should (eq (font-get p-lat :family)
+                              'DejaVu\ Serif))
+                  (should (eq (font-get p-han :family)
+                              'Harano\ Aji\ Mincho))
+                  (should (> (font-get p-lat :size) code-sz))
+                  (should (eq (font-get p-it-lat :slant) 'italic))
+                  (should (eq (font-get p-it-han :family)
+                              'LXGW\ WenKai))
+                  (should (eq (font-get p-it-han :slant) 'normal))
+                  (should (eq (font-get p-code :family)
+                              'DejaVu\ Sans\ Mono))
+                  (should (> (font-get p-code :size) code-sz))
+                  (should (eq (font-get p-head :family)
+                              'DejaVu\ Sans)))
+                (goto-char 1)
+                (mbtype-describe-at-point)
+                (with-current-buffer "*MBType*"
+                  (let ((text (buffer-string)))
+                    (should (string-match-p "prose: enabled" text))
+                    (should (string-match-p
+                             "Category: serif; style: regular"
+                             text))))
+                (mbtype-prose-mode -1)
+                (redisplay t)
+                (should (eq (font-get (font-at 1 (selected-window))
+                                      :family)
+                            'DejaVu\ Sans\ Mono)))
+              ;; Code buffer remains intact on Monospace.
+              (with-current-buffer code-buf
+                (set-window-buffer (selected-window) code-buf)
+                (redisplay t)
+                (should (eq (font-get (font-at 1 (selected-window))
+                                      :family)
+                            'DejaVu\ Sans\ Mono)))))
+        (when (get-buffer "*MBType*")
+          (kill-buffer "*MBType*"))
+        (when (buffer-live-p code-buf) (kill-buffer code-buf))
+        (when (buffer-live-p prose-buf) (kill-buffer prose-buf))))))
 
 (provide 'mbtype-tests)
 ;;; mbtype-tests.el ends here

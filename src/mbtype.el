@@ -25,13 +25,16 @@
 ;;; Commentary:
 
 ;; Enable `mbtype-mode' to configure Latin and CJK typography across
-;; font categories (`monospace', `sans', `serif', `caps'), shared
-;; Han priority, Symbols, Emoji, and character overrides.  Fonts must
-;; be installed separately.
+;; font categories (`monospace', `sans', `serif', `caps'), native UI
+;; and heading faces, shared Han priority, Symbols, Emoji, and
+;; character overrides.  Enable `mbtype-prose-mode' in individual
+;; buffers for Serif prose with proportional inline Monospace.  Fonts
+;; must be installed separately.
 
 ;;; Code:
 
 (require 'cl-lib)
+(require 'face-remap)
 (require 'fontset)
 (require 'subr-x)
 
@@ -398,6 +401,61 @@ keeping language-specific scripts on their configured fonts."
                          (const :tag "Korean" korean)))
   :group 'mbtype)
 
+(defcustom mbtype-ui-face-alist
+  '((variable-pitch . serif)
+    (header-line . monospace)
+    (tab-line . monospace)
+    (tab-bar . monospace)
+    (mode-line . caps)
+    (mode-line-active . caps)
+    (mode-line-inactive . caps)
+    (mode-line-buffer-id . caps)
+    (mode-line-emphasis . caps)
+    (minibuffer-prompt . caps)
+    (completions-group-title . caps)
+    (outline-1 . sans)
+    (outline-2 . sans)
+    (outline-3 . sans)
+    (outline-4 . sans)
+    (outline-5 . sans)
+    (outline-6 . sans)
+    (outline-7 . sans)
+    (outline-8 . sans)
+    (info-title-1 . sans)
+    (info-title-2 . sans)
+    (info-title-3 . sans)
+    (info-title-4 . sans)
+    (info-menu-header . sans)
+    (shr-h1 . sans)
+    (shr-h2 . sans)
+    (shr-h3 . sans)
+    (shr-h4 . sans)
+    (shr-h5 . sans)
+    (shr-h6 . sans)
+    (shortdoc-heading . sans)
+    (custom-group-tag . sans)
+    (custom-group-tag-1 . sans))
+  "Alist mapping UI and heading faces to MBType categories.
+Each entry is (FACE . CATEGORY), where CATEGORY is `monospace',
+`sans', `serif', or `caps'.  Set to nil to leave UI faces untouched.
+Built-in faces loaded after `mbtype-mode' is enabled are applied
+automatically when their defining libraries load."
+  :type '(alist :key-type (symbol :tag "Face")
+                :value-type (choice (const :tag "Monospace" monospace)
+                                    (const :tag "Sans" sans)
+                                    (const :tag "Serif" serif)
+                                    (const :tag "Caps" caps)))
+  :group 'mbtype)
+
+(defcustom mbtype-prose-height nil
+  "Optional relative height factor for `mbtype-prose-mode' buffers.
+When nil, preserve the frame's text size.  When set to a positive
+number such as 1.1, scale prose text and inline `fixed-pitch' text
+together."
+  :type '(choice (const :tag "Preserve frame size" nil)
+                 (number :tag "Relative height factor"))
+  :group 'mbtype)
+
 (defcustom mbtype-frame-predicate #'identity
   "Function accepting a graphical frame to manage.
 Non-nil means manage that frame.  Terminal frames are always skipped.
@@ -545,11 +603,29 @@ Change this option and call `mbtype-refresh' to update the scope."
   '((#x3000 . #x303f) (#xff01 . #xff60) (#xffe0 . #xffe6))
   "East Asian punctuation and fullwidth ranges following Han order.")
 
+(defvar mbtype--ui-attributes
+  '(:inherit :family :weight :slant :width :foundry)
+  "Face attributes MBType may manage on mapped UI and heading faces.")
+
+(defvar mbtype--bold-weights
+  '(semi-bold semibold demi-bold demibold bold
+              extra-bold extrabold ultra-bold ultrabold black heavy)
+  "Face weights treated as bold when matching category styles.")
+
+(defvar mbtype--italic-slants
+  '(italic oblique reverse-italic reverse-oblique)
+  "Face slants treated as italic when matching category styles.")
+
 (cl-defstruct (mbtype--slot (:constructor mbtype--make-slot))
   face attribute baseline applied status)
 
 (cl-defstruct (mbtype--state (:constructor mbtype--make-state))
-  slots issues fontsets rescales)
+  slots ui-slots issues fontsets rescales)
+
+(defvar-local mbtype--prose-cookies nil
+  "Face-remapping cookies owned by `mbtype-prose-mode'.")
+
+(defvar mbtype-prose-mode)
 
 (defvar mbtype--frames (make-hash-table :test #'eq)
   "Managed frames and their restoration records.")
@@ -850,6 +926,19 @@ disables the role and all fallbacks."
                            mbtype-han-font-priority :test #'eq))))
     (user-error
      "Han font priority must list distinct CJK languages"))
+  (unless (and (proper-list-p mbtype-ui-face-alist)
+               (cl-every (lambda (entry)
+                           (and (consp entry)
+                                (symbolp (car entry))
+                                (not (booleanp (car entry)))
+                                (memq (cdr entry)
+                                      mbtype--categories)))
+                         mbtype-ui-face-alist))
+    (user-error "Invalid UI face category mapping"))
+  (unless (or (null mbtype-prose-height)
+              (and (numberp mbtype-prose-height)
+                   (> mbtype-prose-height 0)))
+    (user-error "Prose height must be nil or a positive number"))
   (unless (functionp mbtype-frame-predicate)
     (user-error "Frame predicate must be a function")))
 
@@ -925,26 +1014,53 @@ requested category and style."
                      (eq attribute (mbtype--slot-attribute slot))))
               (mbtype--state-slots state)))
 
+(defun mbtype--ui-slot (state face attribute)
+  "Find UI FACE's ATTRIBUTE record in STATE."
+  (cl-find-if (lambda (slot)
+                (and (eq face (mbtype--slot-face slot))
+                     (eq attribute (mbtype--slot-attribute slot))))
+              (mbtype--state-ui-slots state)))
+
+(defun mbtype--ensure-ui-slots (state face)
+  "Ensure STATE tracks UI attributes for defined FACE."
+  (when (facep face)
+    (let ((slots (mbtype--state-ui-slots state)))
+      (dolist (attribute mbtype--ui-attributes)
+        (unless (mbtype--ui-slot state face attribute)
+          (push (mbtype--make-slot
+                 :face face
+                 :attribute attribute)
+                slots)))
+      (setf (mbtype--state-ui-slots state) slots))))
+
 (defun mbtype--notice (state format-string &rest arguments)
   "Record FORMAT-STRING with ARGUMENTS in STATE."
   (cl-pushnew (apply #'format format-string arguments)
               (mbtype--state-issues state) :test #'equal))
 
+(defun mbtype--check-slot-list (frame state slots)
+  "Capture baselines and release externally changed SLOTS on FRAME.
+Record released slot notices in STATE."
+  (dolist (slot slots)
+    (when (facep (mbtype--slot-face slot))
+      (let ((value (mbtype--read frame slot)))
+        (cond
+         ((null (mbtype--slot-status slot))
+          (setf (mbtype--slot-baseline slot) value))
+         ((and (eq (mbtype--slot-status slot) 'owned)
+               (not (equal value (mbtype--slot-applied slot))))
+          (setf (mbtype--slot-status slot) 'released))))
+      (when (eq (mbtype--slot-status slot) 'released)
+        (mbtype--notice state "%s %s: changed outside MBType"
+                        (mbtype--slot-face slot)
+                        (mbtype--slot-attribute slot))))))
+
 (defun mbtype--check-ownership (frame state)
   "Capture baselines and release externally changed slots on FRAME.
 Update STATE before writing any attributes."
-  (dolist (slot (mbtype--state-slots state))
-    (let ((value (mbtype--read frame slot)))
-      (cond
-       ((null (mbtype--slot-status slot))
-        (setf (mbtype--slot-baseline slot) value))
-       ((and (eq (mbtype--slot-status slot) 'owned)
-             (not (equal value (mbtype--slot-applied slot))))
-        (setf (mbtype--slot-status slot) 'released))))
-    (when (eq (mbtype--slot-status slot) 'released)
-      (mbtype--notice state "%s %s: changed outside MBType"
-                      (mbtype--slot-face slot)
-                      (mbtype--slot-attribute slot)))))
+  (mbtype--check-slot-list frame state (mbtype--state-slots state))
+  (mbtype--check-slot-list frame state
+                           (mbtype--state-ui-slots state)))
 
 (defun mbtype--set (frame slot value)
   "Set SLOT on FRAME to VALUE if it differs."
@@ -1008,10 +1124,28 @@ Nil values restore owned attributes.  Preserve external edits."
     (setf (mbtype--state-fontsets state) nil
           (mbtype--state-rescales state) nil)))
 
+(defun mbtype--restore-ui-face (frame state face)
+  "Restore still-owned UI attributes for FACE in STATE on FRAME."
+  (when (facep face)
+    (dolist (attribute mbtype--ui-attributes)
+      (when-let* ((slot (mbtype--ui-slot state face attribute)))
+        (when (eq (mbtype--slot-status slot) 'owned)
+          (mbtype--set frame slot (mbtype--slot-baseline slot))
+          (setf (mbtype--slot-status slot) nil))))))
+
+(defun mbtype--restore-ui-faces (frame state)
+  "Restore all still-owned UI face attributes in STATE on FRAME."
+  (let (faces)
+    (dolist (slot (mbtype--state-ui-slots state))
+      (cl-pushnew (mbtype--slot-face slot) faces :test #'eq))
+    (dolist (face faces)
+      (mbtype--restore-ui-face frame state face))))
+
 (defun mbtype--restore (frame state)
   "Restore still-owned values in STATE on FRAME."
   (when (frame-live-p frame)
     (mbtype--check-ownership frame state)
+    (mbtype--restore-ui-faces frame state)
     (dolist (face mbtype--faces)
       (mbtype--update-face frame state face nil nil))
     (mbtype--reset-owned-faces frame state)))
@@ -1450,6 +1584,164 @@ Record active fontsets and accumulated RESCALES in STATE."
     (setf (mbtype--state-fontsets state) (nreverse fontsets)
           (mbtype--state-rescales state) (nreverse rescales))))
 
+(defun mbtype--ui-raw-baseline (frame state face attribute)
+  "Return the unmapped baseline ATTRIBUTE of FACE on FRAME."
+  (let ((slot (mbtype--ui-slot state face attribute)))
+    (cond
+     ((and slot (not (eq (mbtype--slot-status slot) 'released)))
+      (mbtype--slot-baseline slot))
+     ((facep face) (face-attribute face attribute frame nil))
+     (t 'unspecified))))
+
+(defun mbtype--ui-effective-baseline (frame state face attr
+                                            &optional visited)
+  "Return effective baseline ATTR for FACE on FRAME using STATE.
+VISITED guards against cycles in face inheritance."
+  (when (and (facep face) (not (memq face visited)))
+    (let ((val (mbtype--ui-raw-baseline frame state face attr)))
+      (if (and val (not (eq val 'unspecified)))
+          val
+        (let* ((inh (mbtype--ui-raw-baseline frame state face
+                                             :inherit))
+               (parents (cond
+                         ((or (null inh) (eq inh 'unspecified)) nil)
+                         ((symbolp inh) (list inh))
+                         ((listp inh) inh)))
+               (owned (mapcar #'cdr mbtype--category-faces))
+               (seen (cons face visited)))
+          (cl-some (lambda (parent)
+                     (unless (memq parent owned)
+                       (mbtype--ui-effective-baseline
+                        frame state parent attr seen)))
+                   parents))))))
+
+(defun mbtype--ui-baseline-style (frame state face)
+  "Return the style symbol matching FACE's baseline on FRAME."
+  (let* ((weight (mbtype--ui-effective-baseline frame state face
+                                                :weight))
+         (slant (mbtype--ui-effective-baseline frame state face
+                                               :slant))
+         (bold (memq weight mbtype--bold-weights))
+         (italic (memq slant mbtype--italic-slants)))
+    (cond
+     ((and bold italic) 'bold-italic)
+     (bold 'bold)
+     (italic 'italic)
+     (t 'regular))))
+
+(defun mbtype--prepend-inherit (own-face baseline)
+  "Return a `:inherit' value placing OWN-FACE ahead of BASELINE."
+  (cond
+   ((or (null baseline) (eq baseline 'unspecified)) own-face)
+   ((symbolp baseline)
+    (if (eq baseline own-face) own-face (list own-face baseline)))
+   ((listp baseline)
+    (cons own-face (remq own-face baseline)))
+   (t own-face)))
+
+(defun mbtype--ui-inherits-non-mono-p (frame state face
+                                             &optional visited)
+  "Return non-nil if FACE inherits a non-monospace UI face on FRAME."
+  (when (and (facep face) (not (memq face visited)))
+    (let* ((inh (mbtype--ui-raw-baseline frame state face :inherit))
+           (parents (cond
+                     ((or (null inh) (eq inh 'unspecified)) nil)
+                     ((symbolp inh) (list inh))
+                     ((listp inh) inh)))
+           (seen (cons face visited)))
+      (cl-some (lambda (parent)
+                 (let ((cat (alist-get parent mbtype-ui-face-alist)))
+                   (or (and cat (not (eq cat 'monospace)))
+                       (mbtype--ui-inherits-non-mono-p
+                        frame state parent seen))))
+               parents))))
+
+(defun mbtype--desired-ui-faces ()
+  "Return deduplicated defined (FACE . CATEGORY) pairs to manage."
+  (let (result seen)
+    (dolist (entry mbtype-ui-face-alist)
+      (let ((face (car entry))
+            (category (cdr entry)))
+        (when (and (not (memq face mbtype--faces))
+                   (not (memq face seen))
+                   (facep face))
+          (push face seen)
+          (push (cons face category) result))))
+    (nreverse result)))
+
+(defun mbtype--apply-ui-face (frame state face category)
+  "Apply CATEGORY to UI FACE on FRAME using STATE."
+  (let* ((style (mbtype--ui-baseline-style frame state face))
+         (own-face (mbtype-category-face category style))
+         (latin-spec (mbtype--style-spec
+                      (mbtype--latin-option category) style))
+         (latin-res (mbtype--resolve-spec latin-spec frame))
+         (latin-plist (and latin-res (plist-get latin-res :spec)))
+         (own-fontset (alist-get (cons category style)
+                                 (mbtype--state-fontsets state)
+                                 nil nil #'equal))
+         (guard-family
+          (and (eq category 'monospace)
+               (null latin-plist)
+               (mbtype--ui-inherits-non-mono-p frame state face)
+               (let ((df (face-attribute 'default :family frame)))
+                 (and (stringp df) df)))))
+    (if (not (or latin-plist own-fontset guard-family))
+        (mbtype--restore-ui-face frame state face)
+      (let* ((base-inh (mbtype--ui-raw-baseline frame state face
+                                                :inherit))
+             (base-fam (mbtype--ui-raw-baseline frame state face
+                                                :family))
+             (desired
+              (list
+               (cons :inherit
+                     (and (or latin-plist own-fontset)
+                          (mbtype--prepend-inherit own-face
+                                                   base-inh)))
+               (cons :family
+                     (or guard-family
+                         (and (plist-get latin-plist :family)
+                              (not (eq base-fam 'unspecified))
+                              (plist-get latin-plist :family)))))))
+        (dolist (attr '(:weight :slant :width :foundry))
+          (let ((base (mbtype--ui-raw-baseline frame state face attr))
+                (val (plist-get latin-plist attr)))
+            (push (cons attr
+                        (and val (not (eq base 'unspecified)) val))
+                  desired)))
+        (dolist (attr mbtype--ui-attributes)
+          (when-let* ((slot (mbtype--ui-slot state face attr)))
+            (unless (eq (mbtype--slot-status slot) 'released)
+              (let ((value (alist-get attr desired)))
+                (cond
+                 (value (mbtype--write frame slot value))
+                 ((eq (mbtype--slot-status slot) 'owned)
+                  (mbtype--set frame slot
+                               (mbtype--slot-baseline slot))
+                  (setf (mbtype--slot-status slot) nil)))))))))))
+
+(defun mbtype--apply-ui-faces (frame state)
+  "Reconcile configured UI and heading faces on FRAME using STATE."
+  (let ((desired (mbtype--desired-ui-faces))
+        existing)
+    (dolist (slot (mbtype--state-ui-slots state))
+      (cl-pushnew (mbtype--slot-face slot) existing :test #'eq))
+    (dolist (face existing)
+      (unless (assq face desired)
+        (mbtype--restore-ui-face frame state face)))
+    (setf (mbtype--state-ui-slots state)
+          (cl-remove-if
+           (lambda (slot)
+             (and (not (assq (mbtype--slot-face slot) desired))
+                  (null (mbtype--slot-status slot))))
+           (mbtype--state-ui-slots state)))
+    (dolist (entry desired)
+      (mbtype--ensure-ui-slots state (car entry)))
+    (mbtype--check-slot-list frame state
+                             (mbtype--state-ui-slots state))
+    (dolist (entry desired)
+      (mbtype--apply-ui-face frame state (car entry) (cdr entry)))))
+
 (defun mbtype--apply (frame)
   "Apply typography to eligible FRAME, preserving external edits."
   (let ((state (mbtype--state frame)))
@@ -1460,7 +1752,8 @@ Record active fontsets and accumulated RESCALES in STATE."
           (dolist (plan (plist-get prepared :plans))
             (apply #'mbtype--update-face frame state plan))
           (mbtype--apply-categories
-           frame state (plist-get prepared :rescales)))
+           frame state (plist-get prepared :rescales))
+          (mbtype--apply-ui-faces frame state))
       ((error quit)
        (mbtype--restore frame state)
        (mbtype--notice state "Application failed: %s"
@@ -1468,6 +1761,13 @@ Record active fontsets and accumulated RESCALES in STATE."
        (signal (car error) (cdr error))))))
 
 ;;; Lifecycle
+
+(defun mbtype--refresh-prose-buffers ()
+  "Reapply `mbtype-prose-mode' remappings in active prose buffers."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (bound-and-true-p mbtype-prose-mode)
+        (mbtype--apply-prose)))))
 
 (defun mbtype--refresh-frames ()
   "Reconcile typography on existing frames."
@@ -1479,7 +1779,8 @@ Record active fontsets and accumulated RESCALES in STATE."
   (dolist (frame (frame-list))
     (when (mbtype--eligible-p frame)
       (mbtype--apply frame)))
-  (mbtype--sync-rescales))
+  (mbtype--sync-rescales)
+  (mbtype--refresh-prose-buffers))
 
 ;;;###autoload
 (defun mbtype-refresh ()
@@ -1493,6 +1794,27 @@ When the mode is disabled, do not change appearance."
         (mbtype--refresh-frames))
     (when (called-interactively-p 'interactive)
       (message "MBType mode is disabled"))))
+
+(defun mbtype--after-load (_file)
+  "Apply newly defined UI faces on managed frames after library load."
+  (when (and mbtype-mode (not mbtype--theme-changing)
+             mbtype-ui-face-alist)
+    (let ((desired (mbtype--desired-ui-faces)))
+      (when desired
+        (maphash
+         (lambda (frame state)
+           (when (and (mbtype--eligible-p frame)
+                      (cl-some
+                       (lambda (entry)
+                         (not (mbtype--ui-slot state (car entry)
+                                               :inherit)))
+                       desired))
+             (condition-case error
+                 (mbtype--apply-ui-faces frame state)
+               (error
+                (message "MBType: %s"
+                         (error-message-string error))))))
+         mbtype--frames)))))
 
 (defun mbtype--new-frame (frame)
   "Set up FRAME without changing other frames."
@@ -1532,6 +1854,7 @@ When the mode is disabled, do not change appearance."
 
 (defun mbtype--disable ()
   "Remove active typography and lifecycle registrations."
+  (remove-hook 'after-load-functions #'mbtype--after-load)
   (remove-hook 'after-make-frame-functions #'mbtype--new-frame)
   (remove-hook 'delete-frame-functions #'mbtype--delete-frame)
   (advice-remove 'enable-theme #'mbtype--around-theme)
@@ -1563,6 +1886,7 @@ Disabling restores still-owned settings and preserves later edits."
         (progn
           (mbtype-refresh)
           (mbtype--install-remappings)
+          (add-hook 'after-load-functions #'mbtype--after-load)
           (add-hook 'after-make-frame-functions
                     #'mbtype--new-frame 90)
           (add-hook 'delete-frame-functions #'mbtype--delete-frame)
@@ -1574,6 +1898,58 @@ Disabling restores still-owned settings and preserves later edits."
            (mbtype--disable)
          (error (message "MBType cleanup: %s"
                          (error-message-string cleanup))))
+       (signal (car error) (cdr error))))))
+
+;;; Prose mode
+
+(defun mbtype--remove-prose ()
+  "Remove `mbtype-prose-mode' remappings from the current buffer."
+  (dolist (cookie mbtype--prose-cookies)
+    (face-remap-remove-relative cookie))
+  (setq mbtype--prose-cookies nil))
+
+(defun mbtype--apply-prose ()
+  "Install `mbtype-prose-mode' remappings in the current buffer."
+  (unless (or (null mbtype-prose-height)
+              (and (numberp mbtype-prose-height)
+                   (> mbtype-prose-height 0)))
+    (user-error "Prose height must be nil or a positive number"))
+  (mbtype--remove-prose)
+  (let ((cookies nil))
+    (push (if mbtype-prose-height
+              (face-remap-add-relative
+               'default 'mbtype-serif-face
+               (list :height mbtype-prose-height))
+            (face-remap-add-relative 'default 'mbtype-serif-face))
+          cookies)
+    (push (face-remap-add-relative 'variable-pitch 'mbtype-serif-face)
+          cookies)
+    (push (face-remap-add-relative 'bold 'mbtype-serif-bold-face)
+          cookies)
+    (push (face-remap-add-relative 'italic 'mbtype-serif-italic-face)
+          cookies)
+    (push (face-remap-add-relative
+           'bold-italic 'mbtype-serif-bold-italic-face)
+          cookies)
+    (push (face-remap-add-relative
+           'fixed-pitch 'mbtype-monospace-face '(:height 1.0))
+          cookies)
+    (setq mbtype--prose-cookies (nreverse cookies))))
+
+;;;###autoload
+(define-minor-mode mbtype-prose-mode
+  "Use MBType Serif typography for prose in the current buffer.
+Remap body text and emphasis to Serif while keeping inline
+`fixed-pitch' text in Monospace scaled to follow prose size.
+Disabling restores only this buffer."
+  :group 'mbtype
+  (if (not mbtype-prose-mode)
+      (mbtype--remove-prose)
+    (condition-case error
+        (mbtype--apply-prose)
+      ((error quit)
+       (setq mbtype-prose-mode nil)
+       (mbtype--remove-prose)
        (signal (car error) (cdr error))))))
 
 ;;; Diagnostics
@@ -1605,9 +1981,22 @@ Disabling restores still-owned settings and preserves later edits."
    ((listp faces)
     (apply #'append (mapcar #'mbtype--flatten-faces faces)))))
 
-(defun mbtype--category-context (faces)
-  "Infer (CATEGORY . STYLE) active for FACES in the current buffer."
-  (let* ((flat (mbtype--flatten-faces faces))
+(defun mbtype--face-category-from-inherit (face frame)
+  "Return (CATEGORY . STYLE) inherited by FACE on FRAME, or nil."
+  (when (facep face)
+    (let* ((inh (face-attribute face :inherit frame nil))
+           (parents (cond
+                     ((or (null inh) (eq inh 'unspecified)) nil)
+                     ((symbolp inh) (list inh))
+                     ((listp inh) inh))))
+      (cl-some (lambda (parent)
+                 (car (rassq parent mbtype--category-faces)))
+               parents))))
+
+(defun mbtype--category-context (faces &optional frame)
+  "Infer (CATEGORY . STYLE) active for FACES on FRAME."
+  (let* ((frame (or frame (selected-frame)))
+         (flat (mbtype--flatten-faces faces))
          (expanded
           (apply #'append
                  (mapcar (lambda (face)
@@ -1618,9 +2007,13 @@ Disabling restores still-owned settings and preserves later edits."
                                (list face))))
                          flat)))
          (direct
-          (cl-some (lambda (face)
-                     (car (rassq face mbtype--category-faces)))
-                   expanded)))
+          (or (cl-some (lambda (face)
+                         (car (rassq face mbtype--category-faces)))
+                       expanded)
+              (cl-some (lambda (face)
+                         (mbtype--face-category-from-inherit
+                          face frame))
+                       flat))))
     (if direct
         direct
       (let* ((def-map (mbtype--flatten-faces
@@ -1737,9 +2130,10 @@ Glyph advance is an isolated font metric, not composition width."
                      (aref (font-get-glyphs font 0 1
                                             (string character)) 0)))
          (faces (get-char-property (point) 'face))
-         (context (mbtype--category-context faces))
+         (context (mbtype--category-context faces frame))
          (category (car context))
          (style (cdr context))
+         (prose (bound-and-true-p mbtype-prose-mode))
          (state (gethash frame mbtype--frames))
          (cat-res (and graphic
                        (mbtype--resolve-category
@@ -1759,8 +2153,9 @@ Glyph advance is an isolated font metric, not composition width."
     (with-help-window "*MBType*"
       (princ (format "Buffer: %s\nFrame: %s\n" buffer-name
                      (frame-parameter frame 'name)))
-      (princ (format "Mode: %s; frame: %s\n"
+      (princ (format "Mode: %s; prose: %s; frame: %s\n"
                      (if mbtype-mode "enabled" "disabled")
+                     (if prose "enabled" "disabled")
                      (if state "managed" "unmanaged")))
       (princ (format "Category: %s; style: %s\n" category style))
       (princ (format "Faces at point: %S\n" faces))
