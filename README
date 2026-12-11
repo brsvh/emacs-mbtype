@@ -58,6 +58,8 @@ made outside MBType.
 (setopt mbtype-monospace-font "Triplicate A Code"
         mbtype-han-font-priority '(chinese japanese korean))
 (mbtype-mode 1)
+;; Optional: enable Serif prose in selected buffers or hooks.
+(add-hook 'text-mode-hook #'mbtype-prose-mode)
 #+end_src
 
 Changes to user options take effect after ~M-x mbtype-refresh~ or the
@@ -68,15 +70,21 @@ frames are untouched.
 *** Commands
 
 - ~mbtype-mode~: global minor mode managing ~default~, ~fixed-pitch~,
-  global emphasis fontset remappings, owned category faces, and owned
-  rescale entries on eligible graphical frames, including new frames
-  and theme changes.
-- ~mbtype-refresh~: apply updated options and frame scope while
-  ~mbtype-mode~ is enabled.
-- ~mbtype-describe-at-point~: open a ~*MBType*~ help buffer showing the
-  active category and style, actual font at point, script, isolated
-  glyph advance, requested Han priority, available candidates, active
-  character overrides, and recorded notices.
+  global emphasis fontset remappings, owned category faces, mapped
+  native UI and heading faces (~mbtype-ui-face-alist~), and owned
+  rescale entries on eligible graphical frames, including new frames,
+  delayed library loads, and theme changes.
+- ~mbtype-prose-mode~: buffer-local minor mode remapping prose body
+  text and emphasis in the current buffer to Serif while keeping inline
+  ~fixed-pitch~ text in Monospace scaled to follow prose size.
+  Disabling affects only the current buffer.
+- ~mbtype-refresh~: apply updated options, prose buffer heights, and
+  frame scope while ~mbtype-mode~ is enabled.
+- ~mbtype-describe-at-point~: open a ~*MBType*~ help buffer showing
+  mode and prose status, the active category and style, actual font at
+  point, script, isolated glyph advance, requested Han priority,
+  available candidates, active character overrides, and recorded
+  notices.
 
 *** Functions
 
@@ -152,6 +160,19 @@ fallback list for that category.
   Setting it to ~nil~ leaves shared ranges to Emacs's native font
   selection while keeping ~kana~, ~hangul~, and ~bopomofo~ on their
   configured fonts.
+- ~mbtype-ui-face-alist~: alist mapping native UI and heading face
+  symbols to categories (~monospace~, ~sans~, ~serif~, or ~caps~), or
+  ~nil~ to leave UI faces unchanged.  Defaults map ~variable-pitch~ to
+  ~serif~; ~header-line~, ~tab-line~, and ~tab-bar~ to ~monospace~;
+  ~mode-line~, ~mode-line-active~, ~mode-line-inactive~,
+  ~mode-line-buffer-id~, ~mode-line-emphasis~, ~minibuffer-prompt~, and
+  ~completions-group-title~ to ~caps~; and built-in heading faces
+  (~outline-1~--~outline-8~, ~info-title-1~--~info-title-4~,
+  ~info-menu-header~, ~shr-h1~--~shr-h6~, ~shortdoc-heading~,
+  ~custom-group-tag~, ~custom-group-tag-1~) to ~sans~.
+- ~mbtype-prose-height~ (default ~nil~): optional positive relative
+  height factor (such as ~1.1~) for ~mbtype-prose-mode~ buffers; inline
+  ~fixed-pitch~ scales with it.
 - ~mbtype-frame-predicate~ (default ~#'identity~): predicate accepting
   a graphical frame to manage.
 
