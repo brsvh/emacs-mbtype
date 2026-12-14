@@ -86,9 +86,32 @@ frames are untouched.
   and tags and task keywords to Caps while keeping emphasized text
   inside tables and blocks Monospace.  Disabling restores only the
   current buffer.
+- ~mbtype-modus-mode~ (in ~mbtype-modus~): global minor mode rebasing
+  MBType typography after the Modus Themes after-load hook finishes.
+- ~mbtype-vertico-mode~ (in ~mbtype-vertico~): global minor mode
+  mapping ~vertico-group-title~ to Caps while keeping candidates and
+  minibuffer input on ordinary letterforms.
+- ~mbtype-transient-mode~ (in ~mbtype-transient~): global minor mode
+  mapping ~transient-heading~ to Sans while keeping keys and suffixes
+  on ordinary letterforms.
+- ~mbtype-doom-modeline-mode~ (in ~mbtype-doom-modeline~): global minor
+  mode refreshing ~doom-modeline~ font height cache and bars after
+  MBType changes while preserving icon fonts.
+- ~mbtype-spacious-padding-mode~ (in ~mbtype-spacious-padding~): global
+  minor mode coordinating MBType ownership around
+  ~spacious-padding-set-faces~ and
+  ~spacious-padding-unset-invisible-dividers~ so padding boxes and
+  typography coexist across enable and disable.
+- ~mbtype-org-modern-mode~ (in ~mbtype-org-modern~): global minor mode
+  mapping ~org-modern~ badges and block labels to Caps and Monospace
+  while preserving ~org-modern-label~ decoration and
+  ~org-modern-symbol~.
 - ~mbtype-refresh~: apply updated options, prose buffer heights, and
   frame scope while ~mbtype-mode~ is enabled, then run
   ~mbtype-after-refresh-hook~.
+- ~mbtype-rebase~: clear released-slot state, recapture fresh baselines,
+  and reapply MBType on managed frames after external face updates that
+  bypass ~enable-theme~.
 - ~mbtype-describe-at-point~: open a ~*MBType*~ help buffer showing
   mode and prose status, the active category and style, actual font at
   point, script, isolated glyph advance, requested Han priority,
@@ -103,6 +126,17 @@ frames are untouched.
 - ~mbtype-category-fontset CATEGORY &optional STYLE FRAME~: return the
   active MBType-owned fontset name for ~CATEGORY~ and ~STYLE~ on
   ~FRAME~, or ~nil~ if unmanaged or not applicable.
+- ~mbtype-face-style FACE &optional FRAME~: return the MBType style
+  symbol matching ~FACE~ on ~FRAME~.
+- ~mbtype-remap-faces ALIST &optional FRAME~: remap faces in ~ALIST~ to
+  MBType categories in the current buffer and return the remapping
+  cookies.
+- ~mbtype-register-ui-faces KEY VARIABLE~ and
+  ~mbtype-unregister-ui-faces KEY~: register or remove an adapter-owned
+  ~(FACE . CATEGORY)~ variable without modifying ~mbtype-ui-face-alist~.
+- ~mbtype-call-suspended FUNCTION &rest ARGUMENTS~: invoke ~FUNCTION~
+  while owned MBType attributes are suspended, then recapture baselines
+  and reapply.
 
 *** User options
 
@@ -113,7 +147,10 @@ property list with keys ~:family~, ~:weight~, ~:slant~, ~:width~,
 language's primary option to ~nil~ disables that language and its
 fallback list for that category.
 
-- Monospace: ~mbtype-monospace-font~ (default ~"Triplicate A Code"~),
+- Monospace: ~mbtype-monospace-font~ (default ~"Triplicate A Code"~;
+  applies only ~:family~ on ~default~ and ~fixed-pitch~ to preserve
+  baseline weight, slant, and width, while category and baseline
+  emphasis faces apply all specified attributes),
   ~mbtype-chinese-monospace-font~ (default ~寒蝉锦书宋Text~ Regular,
   ~寒蝉锦书宋~ Bold, upright ~LXGW WenKai Mono GB~ Regular/Medium
   emphasis with ~LXGW WenKai Mono~ fallbacks),
@@ -194,13 +231,19 @@ fallback list for that category.
 - ~mbtype-after-refresh-hook~ (default ~nil~): hook run after
   ~mbtype-refresh~ and theme rebasing so optional extensions such as
   ~mbtype-org~ can synchronize buffer-local remappings.
+- Adapter face options: ~mbtype-vertico-face-alist~ (default
+  ~'((vertico-group-title . caps))~), ~mbtype-transient-face-alist~
+  (default ~'((transient-heading . sans))~), and
+  ~mbtype-org-modern-face-alist~ (tags/tasks to ~caps~, dates/times,
+  progress bars, and block names to ~monospace~).
 - ~mbtype-frame-predicate~ (default ~#'identity~): predicate accepting
   a graphical frame to manage.
 
 ** License
 
-This project is licensed under GPL version 3 or later; see ~COPYING~.  This README is
-licensed under the GNU Free Documentation License version 1.3 or later.
+This project is licensed under GPL version 3 or later; see ~COPYING~.
+This README is licensed under the GNU Free Documentation License
+version 1.3 or later.
 
 ** GNU Free Documentation License
 
