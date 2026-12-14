@@ -54,12 +54,22 @@
                    (plist :tag "Font specification")))
   "Customization widget type for fallback font lists.")
 
+(defvar mbtype--face-alist-type
+  '(alist :key-type (symbol :tag "Face")
+          :value-type (choice (const :tag "Monospace" monospace)
+                              (const :tag "Sans" sans)
+                              (const :tag "Serif" serif)
+                              (const :tag "Caps" caps)))
+  "Customization widget type for (FACE . CATEGORY) face alists.")
+
 (defcustom mbtype-monospace-font "Triplicate A Code"
   "Latin monospace font specification, or nil to leave it unchanged.
 Accepts a font family string or a plist with keys `:family',
 `:weight', `:slant', `:width', `:foundry', `:scale', `:fallbacks',
 and per-style overrides `:regular', `:bold', `:italic', and
-`:bold-italic'."
+`:bold-italic'.  On `default' and `fixed-pitch', only `:family' is
+applied so frame baseline weight, slant, and width remain preserved;
+category and baseline emphasis faces apply all attributes."
   :type mbtype--font-spec-type
   :group 'mbtype)
 
@@ -440,11 +450,7 @@ Each entry is (FACE . CATEGORY), where CATEGORY is `monospace',
 `sans', `serif', or `caps'.  Set to nil to leave UI faces untouched.
 Built-in faces loaded after `mbtype-mode' is enabled are applied
 automatically when their defining libraries load."
-  :type '(alist :key-type (symbol :tag "Face")
-                :value-type (choice (const :tag "Monospace" monospace)
-                                    (const :tag "Sans" sans)
-                                    (const :tag "Serif" serif)
-                                    (const :tag "Caps" caps)))
+  :type mbtype--face-alist-type
   :group 'mbtype)
 
 (defcustom mbtype-prose-height nil
@@ -548,8 +554,8 @@ reconcile buffer-local face mappings after theme or option changes."
   "Internal remapping face for baseline bold-italic typography."
   :group 'mbtype)
 
-(defvar mbtype--faces '(default fixed-pitch)
-  "Faces whose font families and fontsets MBType manages.")
+(defvar mbtype--core-faces '(default fixed-pitch)
+  "Core baseline faces whose families and fontsets MBType manages.")
 
 (defvar mbtype--categories '(monospace sans serif caps)
   "Supported text font category symbols.")
@@ -563,14 +569,6 @@ reconcile buffer-local face mappings after theme or option changes."
     (italic . :italic)
     (bold-italic . :bold-italic))
   "Mapping from style symbols to specification plist keys.")
-
-(defvar mbtype--spec-keys
-  '(:family :weight :slant :width :foundry :scale :fallbacks)
-  "Allowed keys in a single-style font specification plist.")
-
-(defvar mbtype--role-spec-keys
-  (append mbtype--spec-keys '(:regular :bold :italic :bold-italic))
-  "Allowed keys in a role font specification plist.")
 
 (defvar mbtype--category-faces
   '(((monospace . regular) . mbtype-monospace-face)
@@ -610,13 +608,18 @@ reconcile buffer-local face mappings after theme or option changes."
   '((#x3000 . #x303f) (#xff01 . #xff60) (#xffe0 . #xffe6))
   "East Asian punctuation and fullwidth ranges following Han order.")
 
+(defvar mbtype--shared-targets
+  (cons 'han mbtype--shared-punctuation-ranges)
+  "Fontset targets governed by `mbtype-han-font-priority'.")
+
 (defvar mbtype--ui-attributes
   '(:inherit :family :weight :slant :width :foundry)
   "Face attributes MBType may manage on mapped UI and heading faces.")
 
 (defvar mbtype--bold-weights
-  '(semi-bold semibold demi-bold demibold bold
-              extra-bold extrabold ultra-bold ultrabold black heavy)
+  '(semi-bold semibold demi-bold demibold demi bold
+              extra-bold extrabold ultra-bold ultrabold
+              black heavy ultra-heavy ultraheavy)
   "Face weights treated as bold when matching category styles.")
 
 (defvar mbtype--italic-slants
@@ -627,7 +630,12 @@ reconcile buffer-local face mappings after theme or option changes."
   face attribute baseline applied status)
 
 (cl-defstruct (mbtype--state (:constructor mbtype--make-state))
-  slots ui-slots issues fontsets rescales)
+  slots
+  (ui-slots (make-hash-table :test #'eq))
+  notices
+  fontsets
+  latin-specs
+  rescales)
 
 (defvar-local mbtype--prose-cookies nil
   "Face-remapping cookies owned by `mbtype-prose-mode'.")
@@ -646,100 +654,88 @@ reconcile buffer-local face mappings after theme or option changes."
 (defvar mbtype--rescale-entries nil
   "Owned cons cells installed in `face-font-rescale-alist'.")
 
-(defvar mbtype--remapping-installed nil
-  "Non-nil while MBType owns global baseline style remappings.")
-
-(defvar mbtype--theme-changing nil
-  "Non-nil while a theme operation has suspended typography.")
+(defvar mbtype--suspended nil
+  "Non-nil while MBType face ownership is temporarily suspended.")
 
 (defvar mbtype-mode)
 
 (defvar mbtype--rescale-specs nil
   "Last applied rescale specification alist owned by MBType.")
 
+(defvar mbtype--ui-face-sources nil
+  "Alist of adapter-registered UI face sources keyed by symbol.")
+
 (defun mbtype--nonempty-string-p (value)
   "Return non-nil if VALUE is a nonempty string."
-  (and (stringp value) (> (length value) 0)))
+  (and (stringp value) (not (string-empty-p value))))
 
 (defun mbtype--plist-p (value)
-  "Return non-nil if VALUE is a proper keyword property list."
-  (and (proper-list-p value)
+  "Return non-nil if VALUE is a nonempty keyword property list."
+  (and (consp value)
+       (proper-list-p value)
        (cl-evenp (length value))
-       (let ((cursor value)
-             (ok t))
-         (while (and ok cursor)
-           (unless (keywordp (car cursor))
-             (setq ok nil))
-           (setq cursor (cddr cursor)))
-         ok)))
+       (cl-loop for (key _val) on value by #'cddr
+                always (keywordp key))))
 
-(defun mbtype--valid-spec-p (value &optional allow-fallbacks)
+(defun mbtype--valid-spec-pair-p (key val &optional allow-fallbacks)
+  "Return non-nil if font spec KEY and VAL are valid.
+When ALLOW-FALLBACKS is non-nil, accept a `:fallbacks' list."
+  (pcase key
+    ((or :family :foundry) (mbtype--nonempty-string-p val))
+    ((or :weight :slant :width)
+     (and (symbolp val)
+          (not (booleanp val))
+          (not (keywordp val))
+          (not (eq val 'unspecified))
+          (not (null (ignore-errors (font-spec key val))))))
+    (:scale (and (numberp val) (> val 0)))
+    (:fallbacks (and allow-fallbacks
+                     (proper-list-p val)
+                     (cl-every #'mbtype--valid-spec-p val)))))
+
+(defun mbtype--valid-spec-p (value &optional allow-fallbacks
+                                   allow-missing-family)
   "Return non-nil if VALUE is a valid single-style font spec.
-When ALLOW-FALLBACKS is non-nil, allow a `:fallbacks' key."
+When ALLOW-FALLBACKS is non-nil, accept `:fallbacks'.  When
+ALLOW-MISSING-FAMILY is non-nil, allow omitting `:family' so a
+per-style override can inherit its role's top-level family."
   (cond
    ((mbtype--nonempty-string-p value) t)
-   ((and value (mbtype--plist-p value))
-    (let ((cursor value)
-          (ok t))
-      (while (and ok cursor)
-        (let ((key (car cursor))
-              (val (cadr cursor)))
-          (cond
-           ((eq key :family)
-            (setq ok (mbtype--nonempty-string-p val)))
-           ((memq key '(:weight :slant :width))
-            (setq ok (and (symbolp val) (not (booleanp val)))))
-           ((eq key :foundry)
-            (setq ok (mbtype--nonempty-string-p val)))
-           ((eq key :scale)
-            (setq ok (and (numberp val) (> val 0))))
-           ((and allow-fallbacks (eq key :fallbacks))
-            (setq ok (and (proper-list-p val)
-                          (cl-every #'mbtype--valid-spec-p val))))
-           (t (setq ok nil))))
-        (setq cursor (cddr cursor)))
-      ok))))
+   ((and (mbtype--plist-p value)
+         (or allow-missing-family
+             (mbtype--nonempty-string-p (plist-get value :family))))
+    (cl-loop for (key val) on value by #'cddr
+             always (mbtype--valid-spec-pair-p key val
+                                               allow-fallbacks)))))
 
 (defun mbtype--valid-role-spec-p (value)
   "Return non-nil if VALUE is a valid role font specification."
   (cond
    ((null value) t)
    ((mbtype--nonempty-string-p value) t)
-   ((and value (mbtype--plist-p value))
-    (let ((cursor value)
-          (ok t)
-          (has-family (mbtype--nonempty-string-p
-                       (plist-get value :family))))
-      (while (and ok cursor)
-        (let ((key (car cursor))
-              (val (cadr cursor)))
-          (cond
-           ((eq key :family)
-            (setq ok (mbtype--nonempty-string-p val)))
-           ((memq key '(:weight :slant :width))
-            (setq ok (and (symbolp val) (not (booleanp val)))))
-           ((eq key :foundry)
-            (setq ok (mbtype--nonempty-string-p val)))
-           ((eq key :scale)
-            (setq ok (and (numberp val) (> val 0))))
-           ((eq key :fallbacks)
-            (setq ok (and (proper-list-p val)
-                          (cl-every #'mbtype--valid-spec-p val))))
-           ((memq key '(:regular :bold :italic :bold-italic))
-            (setq ok (mbtype--valid-spec-p val t))
-            (when (or (mbtype--nonempty-string-p val)
-                      (and (listp val)
-                           (mbtype--nonempty-string-p
-                            (plist-get val :family))))
-              (setq has-family t)))
-           (t (setq ok nil))))
-        (setq cursor (cddr cursor)))
-      (and ok has-family)))))
+   ((mbtype--plist-p value)
+    (let* ((top-family (mbtype--nonempty-string-p
+                        (plist-get value :family)))
+           (has-family top-family))
+      (and (cl-loop
+            for (key val) on value by #'cddr
+            always
+            (if (memq key '(:regular :bold :italic :bold-italic))
+                (progn
+                  (when (or (mbtype--nonempty-string-p val)
+                            (and (mbtype--plist-p val)
+                                 (mbtype--nonempty-string-p
+                                  (plist-get val :family))))
+                    (setq has-family t))
+                  (mbtype--valid-spec-p val t top-family))
+              (mbtype--valid-spec-pair-p key val t)))
+           has-family)))))
 
 (defun mbtype--valid-override-target-p (target)
   "Return non-nil if TARGET is a valid character override target."
   (or (characterp target)
-      (and (symbolp target) (not (booleanp target)))
+      (and (symbolp target)
+           (memq target (char-table-extra-slot char-script-table 0)))
       (and (consp target)
            (characterp (car target))
            (characterp (cdr target))
@@ -754,20 +750,39 @@ When ALLOW-FALLBACKS is non-nil, allow a `:fallbacks' key."
          (cl-every #'mbtype--valid-spec-p value))
     value)))
 
-(defun mbtype--category-label (category)
-  "Return the display label for CATEGORY."
-  (pcase category
-    ('monospace "Monospace")
-    ('sans "Sans")
-    ('serif "Serif")
-    ('caps "Caps")))
+(defun mbtype--override-candidates (value)
+  "Return normalized font spec candidates for override VALUE."
+  (delq nil (mapcar #'mbtype--normalize-spec
+                    (mbtype--override-specs value))))
 
-(defun mbtype--language-label (language)
-  "Return the display label for CJK LANGUAGE."
-  (pcase language
-    ('chinese "Chinese")
-    ('japanese "Japanese")
-    ('korean "Korean")))
+(defun mbtype--symbol-label (symbol)
+  "Return the capitalized display label for SYMBOL."
+  (capitalize (symbol-name symbol)))
+
+(defun mbtype--pick-plist (plist keys)
+  "Return a new property list containing non-nil KEYS from PLIST."
+  (let (result)
+    (dolist (key keys)
+      (when-let* ((value (plist-get plist key)))
+        (setq result (plist-put result key value))))
+    result))
+
+(defun mbtype--valid-face-alist-p (alist)
+  "Return non-nil if ALIST is a valid (FACE . CATEGORY) mapping."
+  (and (proper-list-p alist)
+       (cl-every (lambda (entry)
+                   (and (consp entry)
+                        (symbolp (car entry))
+                        (not (booleanp (car entry)))
+                        (memq (cdr entry) mbtype--categories)))
+                 alist)))
+
+(defun mbtype--inherit-list (value)
+  "Normalize a face `:inherit' attribute VALUE to a list of faces."
+  (cond
+   ((or (null value) (eq value 'unspecified)) nil)
+   ((symbolp value) (list value))
+   ((listp value) value)))
 
 (defun mbtype--latin-option (category)
   "Return the configured Latin font spec for CATEGORY."
@@ -821,12 +836,9 @@ When ALLOW-FALLBACKS is non-nil, allow a `:fallbacks' key."
   "Normalize single-style SPEC into a clean property list."
   (cond
    ((mbtype--nonempty-string-p spec) (list :family spec))
-   ((and spec (mbtype--plist-p spec))
-    (let (result)
-      (dolist (key '(:family :weight :slant :width :foundry :scale))
-        (when-let* ((value (plist-get spec key)))
-          (setq result (plist-put result key value))))
-      result))))
+   ((mbtype--plist-p spec)
+    (mbtype--pick-plist
+     spec '(:family :weight :slant :width :foundry :scale)))))
 
 (defun mbtype--style-spec (role-spec style)
   "Extract the normalized single-style spec for STYLE from ROLE-SPEC."
@@ -848,10 +860,8 @@ When ALLOW-FALLBACKS is non-nil, allow a `:fallbacks' key."
              ((or (null over-family)
                   (equal over-family base-family))
               (let ((copy (copy-sequence base)))
-                (dolist (key '(:family :weight :slant :width
-                                       :foundry :scale))
-                  (when-let* ((val (plist-get norm-override key)))
-                    (setq copy (plist-put copy key val))))
+                (cl-loop for (key val) on norm-override by #'cddr
+                         do (setq copy (plist-put copy key val)))
                 copy))
              (t norm-override))))
       (when (mbtype--nonempty-string-p (plist-get merged :family))
@@ -859,12 +869,11 @@ When ALLOW-FALLBACKS is non-nil, allow a `:fallbacks' key."
 
 (defun mbtype--style-fallbacks (role-spec style)
   "Return inline `:fallbacks' from ROLE-SPEC for STYLE."
-  (when (and role-spec (mbtype--plist-p role-spec))
+  (when (mbtype--plist-p role-spec)
     (let* ((override (plist-get role-spec
                                 (alist-get style
                                            mbtype--style-keywords)))
-           (override-fb (and (listp override)
-                             (mbtype--plist-p override)
+           (override-fb (and (mbtype--plist-p override)
                              (plist-member override :fallbacks))))
       (if override-fb
           (cadr override-fb)
@@ -887,35 +896,43 @@ disables the role and all fallbacks."
             (push norm candidates))))
       (delete-dups (nreverse candidates)))))
 
+(defun mbtype--validate-prose-height ()
+  "Signal a `user-error' if `mbtype-prose-height' is invalid."
+  (unless (or (null mbtype-prose-height)
+              (and (numberp mbtype-prose-height)
+                   (> mbtype-prose-height 0)))
+    (user-error "Prose height must be nil or a positive number")))
+
 (defun mbtype--validate-options ()
   "Check configuration before changing any faces."
   (dolist (category mbtype--categories)
     (let ((latin (mbtype--latin-option category)))
       (unless (mbtype--valid-role-spec-p latin)
         (user-error "Invalid %s font specification"
-                    (mbtype--category-label category))))
+                    (mbtype--symbol-label category))))
     (dolist (language mbtype--cjk-languages)
       (let* ((options (mbtype--language-options category language))
              (primary (car options))
              (fallbacks (cdr options)))
         (unless (mbtype--valid-role-spec-p primary)
           (user-error "Invalid %s %s font specification"
-                      (mbtype--language-label language)
-                      (mbtype--category-label category)))
+                      (mbtype--symbol-label language)
+                      (mbtype--symbol-label category)))
         (unless (and (proper-list-p fallbacks)
                      (cl-every #'mbtype--valid-spec-p fallbacks))
           (user-error "Invalid %s %s fallbacks"
-                      (mbtype--language-label language)
-                      (mbtype--category-label category))))))
-  (dolist (entry (list (list "Symbols" mbtype-symbols-font
-                             mbtype-symbols-fallbacks)
-                       (list "Emoji" mbtype-emoji-font
-                             mbtype-emoji-fallbacks)))
-    (unless (mbtype--valid-role-spec-p (nth 1 entry))
-      (user-error "Invalid %s font specification" (nth 0 entry)))
-    (unless (and (proper-list-p (nth 2 entry))
-                 (cl-every #'mbtype--valid-spec-p (nth 2 entry)))
-      (user-error "Invalid %s fallbacks" (nth 0 entry))))
+                      (mbtype--symbol-label language)
+                      (mbtype--symbol-label category))))))
+  (pcase-dolist
+      (`(,label ,primary ,fallbacks)
+       (list (list "Symbols" mbtype-symbols-font
+                   mbtype-symbols-fallbacks)
+             (list "Emoji" mbtype-emoji-font mbtype-emoji-fallbacks)))
+    (unless (mbtype--valid-role-spec-p primary)
+      (user-error "Invalid %s font specification" label))
+    (unless (and (proper-list-p fallbacks)
+                 (cl-every #'mbtype--valid-spec-p fallbacks))
+      (user-error "Invalid %s fallbacks" label)))
   (unless (and (proper-list-p mbtype-character-overrides)
                (cl-every (lambda (entry)
                            (and (consp entry)
@@ -933,19 +950,17 @@ disables the role and all fallbacks."
                            mbtype-han-font-priority :test #'eq))))
     (user-error
      "Han font priority must list distinct CJK languages"))
-  (unless (and (proper-list-p mbtype-ui-face-alist)
-               (cl-every (lambda (entry)
-                           (and (consp entry)
-                                (symbolp (car entry))
-                                (not (booleanp (car entry)))
-                                (memq (cdr entry)
-                                      mbtype--categories)))
-                         mbtype-ui-face-alist))
+  (unless (mbtype--valid-face-alist-p mbtype-ui-face-alist)
     (user-error "Invalid UI face category mapping"))
-  (unless (or (null mbtype-prose-height)
-              (and (numberp mbtype-prose-height)
-                   (> mbtype-prose-height 0)))
-    (user-error "Prose height must be nil or a positive number"))
+  (dolist (entry mbtype--ui-face-sources)
+    (let ((variable (cdr entry)))
+      (unless (and (symbolp variable) (not (booleanp variable))
+                   (boundp variable)
+                   (mbtype--valid-face-alist-p
+                    (symbol-value variable)))
+        (user-error "Invalid UI face category mapping for %s"
+                    (car entry)))))
+  (mbtype--validate-prose-height)
   (unless (functionp mbtype-frame-predicate)
     (user-error "Frame predicate must be a function")))
 
@@ -976,13 +991,60 @@ requested category and style."
       (alist-get (cons category style)
                  (mbtype--state-fontsets state) nil nil #'equal))))
 
-(defun mbtype--eligible-p (frame)
+(defun mbtype--style-from-attrs (weight slant)
+  "Return the MBType style symbol for face WEIGHT and SLANT."
+  (let ((bold (memq weight mbtype--bold-weights))
+        (italic (memq slant mbtype--italic-slants)))
+    (cond
+     ((and bold italic) 'bold-italic)
+     (bold 'bold)
+     (italic 'italic)
+     (t 'regular))))
+
+;;;###autoload
+(defun mbtype-face-style (face &optional frame)
+  "Return the MBType style symbol matching FACE on FRAME.
+FRAME defaults to the selected frame.  On managed frames, inspect
+captured baselines so MBType overrides on parent faces do not skew
+the detected style."
+  (let ((frame (or frame (selected-frame))))
+    (cond
+     ((not (facep face)) 'regular)
+     ((when-let* ((state (gethash frame mbtype--frames)))
+        (mbtype--ui-baseline-style frame state face)))
+     (t
+      (mbtype--style-from-attrs
+       (face-attribute face :weight frame t)
+       (face-attribute face :slant frame t))))))
+
+;;;###autoload
+(defun mbtype-remap-faces (alist &optional frame)
+  "Remap faces in ALIST to MBType categories in the current buffer.
+ALIST maps (FACE . CATEGORY) pairs.  FRAME defaults to the selected
+frame.  Return the list of remapping cookies."
+  (unless (mbtype--valid-face-alist-p alist)
+    (user-error "Invalid face category mapping"))
+  (let ((frame (or frame (selected-frame)))
+        seen cookies)
+    (dolist (entry alist)
+      (let ((face (car entry))
+            (category (cdr entry)))
+        (unless (memq face seen)
+          (push face seen)
+          (push (face-remap-add-relative
+                 face
+                 (mbtype-category-face
+                  category (mbtype-face-style face frame)))
+                cookies))))
+    (nreverse cookies)))
+
+(defun mbtype--frame-eligible-p (frame)
   "Return non-nil if FRAME is eligible for typography."
   (and (frame-live-p frame)
        (display-graphic-p frame)
        (funcall mbtype-frame-predicate frame)))
 
-(defun mbtype--read (frame slot)
+(defun mbtype--read-slot (frame slot)
   "Read the raw attribute for SLOT on FRAME."
   (face-attribute (mbtype--slot-face slot)
                   (mbtype--slot-attribute slot) frame nil))
@@ -1002,58 +1064,65 @@ requested category and style."
        frame (list (cons 'font (cons name font))
                    (cons 'font-parameter parameter))))))
 
-(defun mbtype--state (frame)
+(defun mbtype--frame-state (frame)
   "Return the restoration state for FRAME, creating it if needed."
   (or (gethash frame mbtype--frames)
       (let (slots)
-        (dolist (face mbtype--faces)
-          (dolist (attribute '(:family :fontset))
+        (dolist (face mbtype--core-faces)
+          (dolist (attribute '(:family :foundry :fontset))
             (push (mbtype--make-slot
                    :face face
                    :attribute attribute) slots)))
         (puthash frame (mbtype--make-state :slots (nreverse slots))
                  mbtype--frames))))
 
-(defun mbtype--slot (state face attribute)
-  "Find FACE's ATTRIBUTE record in STATE."
+(defun mbtype--find-slot (slots face attribute)
+  "Find FACE's ATTRIBUTE record in SLOTS."
   (cl-find-if (lambda (slot)
                 (and (eq face (mbtype--slot-face slot))
                      (eq attribute (mbtype--slot-attribute slot))))
-              (mbtype--state-slots state)))
+              slots))
+
+(defun mbtype--core-slot (state face attribute)
+  "Find core FACE's ATTRIBUTE record in STATE."
+  (mbtype--find-slot (mbtype--state-slots state) face attribute))
 
 (defun mbtype--ui-slot (state face attribute)
   "Find UI FACE's ATTRIBUTE record in STATE."
-  (cl-find-if (lambda (slot)
-                (and (eq face (mbtype--slot-face slot))
-                     (eq attribute (mbtype--slot-attribute slot))))
-              (mbtype--state-ui-slots state)))
+  (when-let* ((slots (gethash face (mbtype--state-ui-slots state))))
+    (mbtype--find-slot slots face attribute)))
 
 (defun mbtype--ensure-ui-slots (state face)
   "Ensure STATE tracks UI attributes for defined FACE."
   (when (facep face)
-    (let ((slots (mbtype--state-ui-slots state)))
-      (dolist (attribute mbtype--ui-attributes)
-        (unless (mbtype--ui-slot state face attribute)
-          (push (mbtype--make-slot
-                 :face face
-                 :attribute attribute)
-                slots)))
-      (setf (mbtype--state-ui-slots state) slots))))
+    (let ((table (mbtype--state-ui-slots state)))
+      (unless (gethash face table)
+        (puthash face
+                 (mapcar (lambda (attribute)
+                           (mbtype--make-slot
+                            :face face
+                            :attribute attribute))
+                         mbtype--ui-attributes)
+                 table)))))
 
 (defun mbtype--notice (state format-string &rest arguments)
   "Record FORMAT-STRING with ARGUMENTS in STATE."
   (cl-pushnew (apply #'format format-string arguments)
-              (mbtype--state-issues state) :test #'equal))
+              (mbtype--state-notices state) :test #'equal))
 
 (defun mbtype--check-slot-list (frame state slots)
   "Capture baselines and release externally changed SLOTS on FRAME.
 Record released slot notices in STATE."
   (dolist (slot slots)
     (when (facep (mbtype--slot-face slot))
-      (let ((value (mbtype--read frame slot)))
+      (let ((value (mbtype--read-slot frame slot)))
         (cond
          ((null (mbtype--slot-status slot))
-          (setf (mbtype--slot-baseline slot) value))
+          (setf (mbtype--slot-baseline slot) value
+                (mbtype--slot-status slot) 'observed))
+         ((and (eq (mbtype--slot-status slot) 'observed)
+               (not (equal value (mbtype--slot-baseline slot))))
+          (setf (mbtype--slot-status slot) 'released))
          ((and (eq (mbtype--slot-status slot) 'owned)
                (not (equal value (mbtype--slot-applied slot))))
           (setf (mbtype--slot-status slot) 'released))))
@@ -1062,60 +1131,126 @@ Record released slot notices in STATE."
                         (mbtype--slot-face slot)
                         (mbtype--slot-attribute slot))))))
 
+(defun mbtype--check-ui-slots (frame state)
+  "Capture baselines and detect external UI edits on FRAME in STATE."
+  (maphash (lambda (_face slots)
+             (mbtype--check-slot-list frame state slots))
+           (mbtype--state-ui-slots state)))
+
 (defun mbtype--check-ownership (frame state)
   "Capture baselines and release externally changed slots on FRAME.
 Update STATE before writing any attributes."
   (mbtype--check-slot-list frame state (mbtype--state-slots state))
-  (mbtype--check-slot-list frame state
-                           (mbtype--state-ui-slots state)))
+  (mbtype--check-ui-slots frame state))
 
-(defun mbtype--set (frame slot value)
+(defun mbtype--apply-slot (frame slot value)
   "Set SLOT on FRAME to VALUE if it differs."
-  (unless (equal value (mbtype--read frame slot))
+  (unless (equal value (mbtype--read-slot frame slot))
     (if (eq (mbtype--slot-attribute slot) :fontset)
         (mbtype--set-fontset (mbtype--slot-face slot) frame value)
       (set-face-attribute (mbtype--slot-face slot) frame
                           (mbtype--slot-attribute slot) value))))
 
-(defun mbtype--write (frame slot value)
+(defun mbtype--write-slot (frame slot value)
   "Write VALUE on FRAME using SLOT's captured baseline."
   (setf (mbtype--slot-status slot) 'owned)
   (unwind-protect
-      (mbtype--set frame slot value)
-    (setf (mbtype--slot-applied slot) (mbtype--read frame slot))))
+      (mbtype--apply-slot frame slot value)
+    (setf (mbtype--slot-applied slot)
+          (mbtype--read-slot frame slot))))
 
-(defun mbtype--update-face (frame state face family fontset)
-  "Apply FAMILY and FONTSET to FACE on FRAME using STATE.
-Nil values restore owned attributes.  Preserve external edits."
-  (let* ((latin (mbtype--slot state face :family))
-         (cjk (mbtype--slot state face :fontset))
-         (binding (if (eq (mbtype--slot-status cjk) 'released)
-                      (mbtype--read frame cjk)
-                    (mbtype--slot-baseline cjk)))
+(defun mbtype--restore-slot (frame slot)
+  "Restore SLOT on FRAME if it is still owned by MBType."
+  (when (and (facep (mbtype--slot-face slot))
+             (eq (mbtype--slot-status slot) 'owned))
+    (mbtype--apply-slot frame slot (mbtype--slot-baseline slot))
+    (setf (mbtype--slot-status slot) 'observed)))
+
+(defun mbtype--set-core-family (frame face family foundry)
+  "Set core FACE's `:family' to FAMILY on FRAME, updating `:foundry'.
+Only pass `:foundry' when FOUNDRY is non-nil and differs from FACE's
+current foundry, because passing an unchanged `:foundry' alongside
+`:family' can leave `default's `:font' as an unrealized `font-spec'."
+  (let ((cur-fam (face-attribute face :family frame nil))
+        (cur-fnd (face-attribute face :foundry frame nil)))
+    (cond
+     ((and foundry (not (equal foundry cur-fnd)))
+      (set-face-attribute face frame :foundry foundry :family family))
+     ((not (equal family cur-fam))
+      (set-face-attribute face frame :family family)))))
+
+(defun mbtype--update-core-face (frame state face family foundry
+                                       fontset)
+  "Apply FAMILY, FOUNDRY, and FONTSET to core FACE on FRAME.
+Use STATE for ownership tracking; nil values restore owned attributes
+while preserving external edits."
+  (let* ((latin (mbtype--core-slot state face :family))
+         (foundry-slot (mbtype--core-slot state face :foundry))
+         (fontset-slot (mbtype--core-slot state face :fontset))
+         (binding (if (eq (mbtype--slot-status fontset-slot)
+                          'released)
+                      (mbtype--read-slot frame fontset-slot)
+                    (mbtype--slot-baseline fontset-slot)))
          ready)
     (unwind-protect
         (progn
           (unless (eq (mbtype--slot-status latin) 'released)
-            (cond
-             (family (mbtype--write frame latin family))
-             ((eq (mbtype--slot-status latin) 'owned)
-              (mbtype--set frame latin (mbtype--slot-baseline latin))
-              (setf (mbtype--slot-status latin) nil))))
+            (if family
+                (let ((target-foundry
+                       (and (not (eq (mbtype--slot-status
+                                      foundry-slot)
+                                     'released))
+                            (not (eq (mbtype--slot-baseline
+                                      foundry-slot)
+                                     'unspecified))
+                            foundry)))
+                  (setf (mbtype--slot-status latin) 'owned)
+                  (when target-foundry
+                    (setf (mbtype--slot-status foundry-slot) 'owned))
+                  (unwind-protect
+                      (mbtype--set-core-family
+                       frame face family target-foundry)
+                    (setf (mbtype--slot-applied latin)
+                          (mbtype--read-slot frame latin))
+                    (when target-foundry
+                      (setf (mbtype--slot-applied foundry-slot)
+                            (mbtype--read-slot frame foundry-slot)))))
+              (when (eq (mbtype--slot-status latin) 'owned)
+                (let ((restore-foundry
+                       (and (eq (mbtype--slot-status foundry-slot)
+                                'owned)
+                            (mbtype--slot-baseline foundry-slot))))
+                  (mbtype--set-core-family
+                   frame face (mbtype--slot-baseline latin)
+                   restore-foundry)
+                  (setf (mbtype--slot-status latin) 'observed)
+                  (when restore-foundry
+                    (setf (mbtype--slot-status foundry-slot)
+                          'observed))))))
           (setq ready t))
       ;; A family write can replace the frame fontset, even if it
       ;; signals.  Restore the binding before an outer rollback.
       (if (and ready fontset
-               (not (eq (mbtype--slot-status cjk) 'released)))
-          (mbtype--write frame cjk fontset)
-        (mbtype--set frame cjk binding)
-        (when (eq (mbtype--slot-status cjk) 'owned)
-          (setf (mbtype--slot-status cjk) nil))))))
+               (not (eq (mbtype--slot-status fontset-slot)
+                        'released)))
+          (mbtype--write-slot frame fontset-slot fontset)
+        (mbtype--apply-slot frame fontset-slot binding)
+        (when (eq (mbtype--slot-status fontset-slot) 'owned)
+          (setf (mbtype--slot-status fontset-slot) 'observed))))))
+
+(defun mbtype--set-owned-fontset (frame face fontset fallback)
+  "Set owned FACE's `:fontset' on FRAME to FONTSET or FALLBACK.
+When FONTSET is nil, reset to FALLBACK only if FACE currently has a
+string `:fontset'."
+  (cond
+   (fontset (set-face-attribute face frame :fontset fontset))
+   ((and (stringp fallback)
+         (stringp (face-attribute face :fontset frame nil)))
+    (set-face-attribute face frame :fontset fallback))))
 
 (defun mbtype--reset-owned-faces (frame state)
-  "Reset MBType-owned category and baseline style faces on FRAME."
-  (let* ((default-slot (mbtype--slot state 'default :fontset))
-         (baseline (and default-slot
-                        (mbtype--slot-baseline default-slot))))
+  "Reset MBType-owned category and baseline faces on FRAME in STATE."
+  (let ((fallback (face-attribute 'default :fontset frame nil)))
     (dolist (face (append (mapcar #'cdr mbtype--category-faces)
                           (mapcar #'cdr
                                   mbtype--baseline-style-faces)))
@@ -1125,53 +1260,48 @@ Nil values restore owned attributes.  Preserve external edits."
                           :slant 'unspecified
                           :width 'unspecified
                           :foundry 'unspecified)
-      (when (and (stringp baseline)
-                 (stringp (face-attribute face :fontset frame nil)))
-        (set-face-attribute face frame :fontset baseline)))
+      (mbtype--set-owned-fontset frame face nil fallback))
     (setf (mbtype--state-fontsets state) nil
+          (mbtype--state-latin-specs state) nil
           (mbtype--state-rescales state) nil)))
 
 (defun mbtype--restore-ui-face (frame state face)
   "Restore still-owned UI attributes for FACE in STATE on FRAME."
-  (when (facep face)
-    (dolist (attribute mbtype--ui-attributes)
-      (when-let* ((slot (mbtype--ui-slot state face attribute)))
-        (when (eq (mbtype--slot-status slot) 'owned)
-          (mbtype--set frame slot (mbtype--slot-baseline slot))
-          (setf (mbtype--slot-status slot) nil))))))
+  (dolist (slot (gethash face (mbtype--state-ui-slots state)))
+    (mbtype--restore-slot frame slot)))
 
 (defun mbtype--restore-ui-faces (frame state)
   "Restore all still-owned UI face attributes in STATE on FRAME."
-  (let (faces)
-    (dolist (slot (mbtype--state-ui-slots state))
-      (cl-pushnew (mbtype--slot-face slot) faces :test #'eq))
-    (dolist (face faces)
-      (mbtype--restore-ui-face frame state face))))
+  (maphash (lambda (_face slots)
+             (dolist (slot slots)
+               (mbtype--restore-slot frame slot)))
+           (mbtype--state-ui-slots state)))
 
-(defun mbtype--restore (frame state)
+(defun mbtype--restore-frame (frame state)
   "Restore still-owned values in STATE on FRAME."
   (when (frame-live-p frame)
     (mbtype--check-ownership frame state)
     (mbtype--restore-ui-faces frame state)
-    (dolist (face mbtype--faces)
-      (mbtype--update-face frame state face nil nil))
-    (mbtype--reset-owned-faces frame state)))
+    (dolist (face mbtype--core-faces)
+      (mbtype--update-core-face frame state face nil nil nil))
+    (mbtype--reset-owned-faces frame state)
+    ;; Allow suspended operations to recapture fresh baselines.
+    (dolist (slot (mbtype--state-slots state))
+      (unless (eq (mbtype--slot-status slot) 'released)
+        (setf (mbtype--slot-status slot) nil)))
+    (maphash (lambda (_face slots)
+               (dolist (slot slots)
+                 (unless (eq (mbtype--slot-status slot) 'released)
+                   (setf (mbtype--slot-status slot) nil))))
+             (mbtype--state-ui-slots state))))
 
 (defun mbtype--font-spec-from-plist (plist)
-  "Create an Emacs font-spec from normalized PLIST."
+  "Create an Emacs `font-spec' from normalized PLIST."
   (let ((spec (font-spec :family (plist-get plist :family))))
     (dolist (attribute '(:weight :slant :width :foundry))
       (when-let* ((value (plist-get plist attribute)))
         (font-put spec attribute value)))
     spec))
-
-(defun mbtype--fontset-plist (plist)
-  "Return the fontset-relevant subset of normalized PLIST."
-  (let (result)
-    (dolist (key '(:family :weight :slant :width :foundry))
-      (when-let* ((value (plist-get plist key)))
-        (setq result (plist-put result key value))))
-    result))
 
 (defun mbtype--resolve-spec (plist frame &optional face)
   "Resolve normalized font PLIST on FRAME, respecting FACE if given.
@@ -1182,12 +1312,14 @@ nil if no installed font matches.  Keep family aliases in `:spec'."
       (dolist (attribute '(:weight :slant :width :foundry))
         (let ((value (or (plist-get plist attribute)
                          (and face
+                              (not (eq attribute :foundry))
                               (face-attribute face attribute frame
                                               'default)))))
           (when (and value (not (eq value 'unspecified)))
             (font-put spec attribute value))))
       (when-let* ((entity (car (list-fonts spec frame 1))))
-        (list :spec (mbtype--fontset-plist plist)
+        (list :spec (mbtype--pick-plist
+                     plist '(:family :weight :slant :width :foundry))
               :entity entity
               :scale (plist-get plist :scale))))))
 
@@ -1208,7 +1340,13 @@ nil if no installed font matches.  Keep family aliases in `:spec'."
       (when (plist-get spec :slant)
         (when-let* ((slant (font-get entity :slant)))
           (setq key (plist-put key :slant slant))))
-      (cons key scale))))
+      (when (plist-get spec :width)
+        (when-let* ((width (font-get entity :width)))
+          (setq key (plist-put key :width width))))
+      (when (plist-get spec :foundry)
+        (when-let* ((foundry (font-get entity :foundry)))
+          (setq key (plist-put key :foundry (symbol-name foundry)))))
+      (cons key (float scale)))))
 
 (defun mbtype--sync-rescales ()
   "Reconcile owned `face-font-rescale-alist' entries across frames."
@@ -1219,7 +1357,11 @@ nil if no installed font matches.  Keep family aliases in `:spec'."
          (unless (assoc (car entry) desired)
            (push entry desired))))
      mbtype--frames)
-    (setq desired (nreverse desired))
+    ;; Keep more specific keys (e.g. with :weight/:slant) ahead of
+    ;; family-only entries so `face-font-rescale-alist' matches them.
+    (setq desired
+          (cl-stable-sort (nreverse desired) #'>
+                          :key (lambda (entry) (length (car entry)))))
     (unless (equal desired mbtype--rescale-specs)
       (when mbtype--rescale-entries
         (setq face-font-rescale-alist
@@ -1237,15 +1379,24 @@ nil if no installed font matches.  Keep family aliases in `:spec'."
 
 (defun mbtype--strip-remappings (alist)
   "Return ALIST without MBType-owned baseline remapping faces."
-  (let ((owned (mapcar #'cdr mbtype--baseline-style-faces))
-        result)
+  (let (result)
     (dolist (entry alist)
       (let* ((face (car entry))
              (specs (cdr entry))
              (filtered
-              (if (listp specs)
-                  (cl-remove-if (lambda (item) (memq item owned))
-                                specs)
+              (if (and (consp specs) (proper-list-p specs)
+                       (not (keywordp (car specs))))
+                  (let (kept)
+                    (dolist (item specs)
+                      (cond
+                       ((rassq item mbtype--baseline-style-faces))
+                       ((and (consp item) (proper-list-p item)
+                             (= (length item) 2)
+                             (rassq (car item)
+                                    mbtype--baseline-style-faces))
+                        (push (cadr item) kept))
+                       (t (push item kept))))
+                    (nreverse kept))
                 specs)))
         (cond
          ((equal filtered specs) (push entry result))
@@ -1253,23 +1404,61 @@ nil if no installed font matches.  Keep family aliases in `:spec'."
          (filtered (push (cons face filtered) result)))))
     (nreverse result)))
 
-(defun mbtype--install-remappings ()
-  "Install global baseline style remappings without duplicating."
-  (let ((alist (mbtype--strip-remappings
-                (default-value 'face-remapping-alist))))
+(defun mbtype--copy-remappings (alist)
+  "Return a fresh spine copy of face-remapping ALIST."
+  (mapcar (lambda (entry)
+            (if (proper-list-p entry)
+                (copy-sequence entry)
+              (cons (car entry) (cdr entry))))
+          alist))
+
+(defun mbtype--detach-local-remappings (&rest _)
+  "Copy shared default entries before buffer-local face remapping.
+Emacs `face-remap-add-relative', `face-remap-set-base', and
+`face-remap-reset-base' mutate alist entries in place, which would
+otherwise alter global default remappings."
+  (let ((default (default-value 'face-remapping-alist)))
+    (when (and default
+               (cl-some (lambda (cell) (memq cell default))
+                        face-remapping-alist))
+      (setq-local face-remapping-alist
+                  (mbtype--copy-remappings face-remapping-alist)))))
+
+(defun mbtype--insert-remappings (alist)
+  "Return ALIST with MBType baseline style remappings inserted.
+Combine each baseline style face with its trailing target face into a
+single base entry so baseline weight/slant overrides apply while
+relative buffer remappings still take priority over it."
+  (let ((copy (mbtype--copy-remappings
+               (mbtype--strip-remappings alist))))
     (dolist (entry (reverse mbtype--baseline-style-faces))
       (let* ((target (car entry))
              (own (cdr entry))
-             (existing (assq target alist)))
+             (existing (assq target copy)))
         (if existing
-            (setcdr existing
-                    (append (if (listp (cdr existing))
-                                (copy-sequence (cdr existing))
-                              (list (cdr existing)))
-                            (list own)))
-          (push (list target target own) alist))))
-    (setq-default face-remapping-alist alist)
-    (setq mbtype--remapping-installed t)))
+            (let* ((raw (cdr existing))
+                   (specs (if (and (consp raw) (proper-list-p raw)
+                                   (not (keywordp (car raw))))
+                              (copy-sequence raw)
+                            (list raw))))
+              (setcdr existing
+                      (if (eq (car (last specs)) target)
+                          (append (butlast specs)
+                                  (list (list own target)))
+                        (append specs (list own)))))
+          (push (list target (list own target)) copy))))
+    copy))
+
+(defun mbtype--install-remappings ()
+  "Install baseline style remappings globally and in local buffers."
+  (setq-default face-remapping-alist
+                (mbtype--insert-remappings
+                 (default-value 'face-remapping-alist)))
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (local-variable-p 'face-remapping-alist)
+        (setq face-remapping-alist
+              (mbtype--insert-remappings face-remapping-alist))))))
 
 (defun mbtype--remove-remappings ()
   "Remove MBType-owned global and inherited baseline remappings."
@@ -1280,8 +1469,7 @@ nil if no installed font matches.  Keep family aliases in `:spec'."
     (with-current-buffer buffer
       (when (local-variable-p 'face-remapping-alist)
         (setq face-remapping-alist
-              (mbtype--strip-remappings face-remapping-alist)))))
-  (setq mbtype--remapping-installed nil))
+              (mbtype--strip-remappings face-remapping-alist))))))
 
 (defun mbtype--native-fontset (name frame)
   "Describe an ordinary automatic fontset NAME on FRAME.
@@ -1314,40 +1502,14 @@ supported.  The query API cannot export arbitrary specs losslessly."
          info)
         (and valid (list t registry)))))))
 
-(defun mbtype--language-script-p (script)
-  "Return non-nil if SCRIPT belongs to one CJK language."
-  (rassq script mbtype--language-scripts))
-
 (defun mbtype--shared-punctuation-p (character)
   "Return non-nil if CHARACTER follows Han punctuation priority."
-  (and (not (mbtype--language-script-p
-             (aref char-script-table character)))
-       (cl-some (lambda (bounds)
-                  (<= (car bounds) character (cdr bounds)))
-                mbtype--shared-punctuation-ranges)))
+  (cl-some (lambda (bounds)
+             (<= (car bounds) character (cdr bounds)))
+           mbtype--shared-punctuation-ranges))
 
-(defun mbtype--shared-ranges ()
-  "Return shared Han and East Asian punctuation fontset targets.
-Exclude characters belonging to language-specific CJK scripts."
-  (let ((ranges '(han)))
-    (dolist (bounds mbtype--shared-punctuation-ranges)
-      (let ((start nil)
-            (char (car bounds))
-            (end (cdr bounds)))
-        (while (<= char end)
-          (if (mbtype--language-script-p
-               (aref char-script-table char))
-              (when start
-                (push (cons start (1- char)) ranges)
-                (setq start nil))
-            (unless start
-              (setq start char)))
-          (setq char (1+ char)))
-        (when start
-          (push (cons start end) ranges))))
-    (nreverse ranges)))
-
-(defun mbtype--resolve-list (candidates frame label &optional state)
+(defun mbtype--resolve-candidates (candidates frame label
+                                              &optional state)
   "Resolve normalized CANDIDATES on FRAME.
 Return a plist (:specs SPEC-LIST :rescales RESCALE-LIST).
 When STATE is non-nil, record unavailable families with LABEL."
@@ -1373,9 +1535,9 @@ non-nil, record unavailable notices there."
       (let* ((options (mbtype--language-options category language))
              (candidates (mbtype--role-candidates
                           (car options) (cdr options) style))
-             (result (mbtype--resolve-list
+             (result (mbtype--resolve-candidates
                       candidates frame
-                      (mbtype--language-label language) state)))
+                      (mbtype--symbol-label language) state)))
         (setq rescales (append rescales
                                (plist-get result :rescales)))
         (push (cons language (plist-get result :specs)) resolved)))
@@ -1388,38 +1550,32 @@ non-nil, record unavailable notices there."
     (setq shared (nreverse shared))
     (push (cons 'shared shared) resolved)
     (when shared
-      (dolist (range (mbtype--shared-ranges))
-        (push (cons range shared) mappings)))
+      (dolist (target mbtype--shared-targets)
+        (push (cons target shared) mappings)))
     (dolist (entry mbtype--language-scripts)
       (when-let* ((specs (alist-get (car entry) resolved)))
         (push (cons (cdr entry) specs) mappings)))
-    (let* ((sym-cands (mbtype--role-candidates
-                       mbtype-symbols-font
-                       mbtype-symbols-fallbacks style))
-           (sym-res (mbtype--resolve-list
-                     sym-cands frame "Symbols" state))
-           (emo-cands (mbtype--role-candidates
-                       mbtype-emoji-font
-                       mbtype-emoji-fallbacks style))
-           (emo-res (mbtype--resolve-list
-                     emo-cands frame "Emoji" state)))
-      (setq rescales (append rescales
-                             (plist-get sym-res :rescales)
-                             (plist-get emo-res :rescales)))
-      (when-let* ((specs (plist-get sym-res :specs)))
-        (push (cons 'symbol specs) mappings))
-      (when-let* ((specs (plist-get emo-res :specs)))
-        (push (cons 'emoji specs) mappings))
-      (push (cons 'symbols (plist-get sym-res :specs)) resolved)
-      (push (cons 'emoji (plist-get emo-res :specs)) resolved))
+    (pcase-dolist
+        (`(,label ,key ,script ,primary ,fallbacks)
+         (list (list "Symbols" 'symbols 'symbol
+                     mbtype-symbols-font mbtype-symbols-fallbacks)
+               (list "Emoji" 'emoji 'emoji
+                     mbtype-emoji-font mbtype-emoji-fallbacks)))
+      (let* ((cands (mbtype--role-candidates
+                     primary fallbacks style))
+             (res (mbtype--resolve-candidates cands frame label
+                                              state))
+             (specs (plist-get res :specs)))
+        (setq rescales (append rescales (plist-get res :rescales)))
+        (when specs
+          (push (cons script specs) mappings))
+        (push (cons key specs) resolved)))
     (when (proper-list-p mbtype-character-overrides)
       (dolist (entry mbtype-character-overrides)
         (when (and (consp entry)
                    (mbtype--valid-override-target-p (car entry)))
-          (let* ((raw (mbtype--override-specs (cdr entry)))
-                 (cands (delq nil (mapcar #'mbtype--normalize-spec
-                                          raw)))
-                 (res (mbtype--resolve-list
+          (let* ((cands (mbtype--override-candidates (cdr entry)))
+                 (res (mbtype--resolve-candidates
                        cands frame "override" state)))
             (setq rescales (append rescales
                                    (plist-get res :rescales)))
@@ -1455,147 +1611,178 @@ MAPPINGS is an alist of (TARGET . SPEC-PLISTS) entries."
                 (setq append 'append))))
           (puthash key name mbtype--fontsets)))))
 
-(defun mbtype--style-default-weight (style)
-  "Return the implicit weight for STYLE, or `unspecified'."
-  (if (memq style '(bold bold-italic)) 'bold 'unspecified))
+(defun mbtype--resolve-latin (role-spec style frame &optional face)
+  "Resolve the first available Latin font for ROLE-SPEC and STYLE.
+Resolve on FRAME, respecting FACE attributes when non-nil."
+  (cl-some (lambda (spec) (mbtype--resolve-spec spec frame face))
+           (mbtype--role-candidates role-spec nil style)))
 
-(defun mbtype--style-default-slant (style)
-  "Return the implicit slant for STYLE, or `unspecified'."
-  (if (memq style '(italic bold-italic)) 'italic 'unspecified))
-
-(defun mbtype--prepare (frame state)
+(defun mbtype--prepare-frame (frame state)
   "Resolve desired settings for FRAME without changing its faces.
 Record missing fonts and unsupported mappings in STATE."
   (let* ((mono-reg (mbtype--resolve-category
                     frame 'monospace 'regular state))
          (mappings (plist-get mono-reg :mappings))
-         (rescales (copy-sequence (plist-get mono-reg :rescales)))
-         (latin-spec (mbtype--style-spec
-                      mbtype-monospace-font 'regular))
-         plans)
-    (dolist (face mbtype--faces)
-      (let* ((resolved (mbtype--resolve-spec latin-spec frame face))
+         (latin-primary (mbtype--style-spec
+                         mbtype-monospace-font 'regular))
+         plans rescales)
+    (dolist (face mbtype--core-faces)
+      (let* ((resolved (mbtype--resolve-latin
+                        mbtype-monospace-font 'regular frame face))
              (family (and resolved
                           (plist-get (plist-get resolved :spec)
                                      :family)))
-             (cjk (mbtype--slot state face :fontset))
-             (base (mbtype--slot-baseline cjk))
+             (foundry (and resolved
+                           (or (plist-get (plist-get resolved :spec)
+                                          :foundry)
+                               (when-let* ((fnd
+                                            (font-get
+                                             (plist-get resolved
+                                                        :entity)
+                                             :foundry)))
+                                 (symbol-name fnd)))))
+             (fontset-slot (mbtype--core-slot state face :fontset))
+             (base (mbtype--slot-baseline fontset-slot))
              fontset)
         (when resolved
           (when-let* ((scale (mbtype--rescale-entry resolved)))
             (push scale rescales)))
-        (when (and latin-spec (not family))
+        (when (and latin-primary (not family))
           (mbtype--notice state "%s: unavailable Latin font %s"
-                          face (plist-get latin-spec :family)))
+                          face (plist-get latin-primary :family)))
         ;; An unspecified binding already inherits the frame fontset.
         ;; The native setter cannot restore an unspecified binding.
         (when (and mappings (stringp base)
-                   (not (eq (mbtype--slot-status cjk) 'released)))
+                   (not (eq (mbtype--slot-status fontset-slot)
+                            'released)))
           (if-let* ((native (mbtype--native-fontset base frame)))
               (setq fontset (mbtype--ensure-fontset native mappings))
             (mbtype--notice state "%s: custom fontset retained"
                             face)))
-        (push (list face family fontset) plans)))
+        (push (list face family foundry fontset) plans)))
     (list :plans (nreverse plans)
-          :rescales rescales)))
+          :mono-reg mono-reg
+          :rescales (nreverse rescales))))
 
-(defun mbtype--apply-categories (frame state rescales)
+(defun mbtype--apply-categories (frame state prepared)
   "Configure owned category and baseline style faces on FRAME.
-Record active fontsets and accumulated RESCALES in STATE."
-  (let* ((default-family (mbtype--slot state 'default :family))
-         (default-cjk (mbtype--slot state 'default :fontset))
-         (base-fontset (mbtype--slot-baseline default-cjk))
+Use PREPARED baseline resolutions and record active fontsets,
+resolved Latin specs, and ordered rescales in STATE."
+  (let* ((default-family (mbtype--core-slot state 'default :family))
+         (default-fontset (mbtype--core-slot state 'default :fontset))
+         (base-fontset (mbtype--slot-baseline default-fontset))
+         (fontset-owned
+          (not (eq (mbtype--slot-status default-fontset) 'released)))
+         (fallback-fontset
+          (if fontset-owned
+              base-fontset
+            (mbtype--read-slot frame default-fontset)))
          (native (and (stringp base-fontset)
                       (mbtype--native-fontset base-fontset frame)))
-         (mono-reg-spec (mbtype--style-spec
-                         mbtype-monospace-font 'regular))
-         fontsets)
+         (mono-reg (plist-get prepared :mono-reg))
+         (rescales (nreverse (copy-sequence
+                              (plist-get prepared :rescales))))
+         fontsets latin-specs)
     (dolist (category mbtype--categories)
       (dolist (style mbtype--styles)
-        (let* ((latin-spec (mbtype--style-spec
-                            (mbtype--latin-option category) style))
-               (latin-res (mbtype--resolve-spec latin-spec frame))
+        (let* ((latin-res (mbtype--resolve-latin
+                           (mbtype--latin-option category)
+                           style frame))
                (latin-plist (and latin-res
                                  (plist-get latin-res :spec)))
-               (cat-res (mbtype--resolve-category
-                         frame category style))
+               (cat-res (if (and (eq category 'monospace)
+                                 (eq style 'regular))
+                            mono-reg
+                          (mbtype--resolve-category
+                           frame category style)))
                (mappings (plist-get cat-res :mappings))
                (fontset (and native mappings
                              (mbtype--ensure-fontset native
                                                      mappings)))
-               (own-face (mbtype-category-face category style)))
+               (own-face (mbtype-category-face category style))
+               (key (cons category style)))
           (when latin-res
             (when-let* ((scale (mbtype--rescale-entry latin-res)))
               (push scale rescales)))
-          (setq rescales (append (plist-get cat-res :rescales)
-                                 rescales))
+          (dolist (scale (plist-get cat-res :rescales))
+            (push scale rescales))
+          (when latin-plist
+            (push (cons key latin-plist) latin-specs))
           (when fontset
-            (push (cons (cons category style) fontset) fontsets))
-          (set-face-attribute
-           own-face frame
-           :family (or (plist-get latin-plist :family) 'unspecified)
-           :weight (or (plist-get latin-plist :weight)
-                       (mbtype--style-default-weight style))
-           :slant (or (plist-get latin-plist :slant)
-                      (mbtype--style-default-slant style))
-           :width (or (plist-get latin-plist :width) 'unspecified)
-           :foundry (or (plist-get latin-plist :foundry)
-                        'unspecified))
-          (cond
-           (fontset
-            (set-face-attribute own-face frame :fontset fontset))
-           ((and (stringp base-fontset)
-                 (stringp (face-attribute own-face :fontset frame
-                                          nil)))
-            (set-face-attribute own-face frame :fontset
-                                base-fontset)))
-          (when (and (eq category 'monospace)
-                     (assq style mbtype--baseline-style-faces))
-            (let* ((base-face
-                    (alist-get style mbtype--baseline-style-faces))
-                   (family-owned
+            (push (cons key fontset) fontsets))
+          (let ((own-family
+                 (or (plist-get latin-plist :family)
+                     (and (eq category 'monospace)
+                          (let ((df (face-attribute 'default :family
+                                                    frame)))
+                            (and (stringp df) df)))
+                     'unspecified)))
+            (set-face-attribute
+             own-face frame
+             :family own-family
+             :weight (or (plist-get latin-plist :weight)
+                         (if (memq style '(bold bold-italic))
+                             'bold
+                           'unspecified))
+             :slant (or (plist-get latin-plist :slant)
+                        (if (memq style '(italic bold-italic))
+                            'italic
+                          'unspecified))
+             :width (or (plist-get latin-plist :width) 'unspecified)
+             :foundry (or (plist-get latin-plist :foundry)
+                          'unspecified)))
+          (mbtype--set-owned-fontset
+           frame own-face
+           (or fontset
+               (and (eq category 'monospace)
+                    (stringp fallback-fontset)
+                    fallback-fontset))
+           fallback-fontset)
+          (when-let* ((base-face
+                       (and (eq category 'monospace)
+                            (alist-get
+                             style mbtype--baseline-style-faces))))
+            (let* ((family-owned
                     (not (eq (mbtype--slot-status default-family)
                              'released)))
-                   (fontset-owned
-                    (not (eq (mbtype--slot-status default-cjk)
-                             'released)))
+                   (mono-reg-spec
+                    (alist-get '(monospace . regular) latin-specs
+                               nil nil #'equal))
+                   (mono-reg-family
+                    (plist-get mono-reg-spec :family))
+                   (mono-reg-foundry
+                    (plist-get mono-reg-spec :foundry))
+                   (attrs (and family-owned latin-plist))
                    (diff-family
-                    (and family-owned latin-plist
-                         (not (equal (plist-get latin-plist :family)
-                                     (plist-get mono-reg-spec
-                                                :family)))
-                         (plist-get latin-plist :family))))
+                    (and attrs
+                         (not (equal (plist-get attrs :family)
+                                     mono-reg-family))
+                         (plist-get attrs :family)))
+                   (diff-foundry
+                    (and attrs
+                         (or diff-family
+                             (not (equal (plist-get attrs :foundry)
+                                         mono-reg-foundry)))
+                         (plist-get attrs :foundry))))
               (set-face-attribute
                base-face frame
                :family (or diff-family 'unspecified)
-               :weight (or (and family-owned
-                                (plist-get latin-plist :weight))
-                           'unspecified)
-               :slant (or (and family-owned
-                               (plist-get latin-plist :slant))
-                          'unspecified)
-               :width (or (and family-owned
-                               (plist-get latin-plist :width))
-                          'unspecified)
-               :foundry (or (and family-owned
-                                 (plist-get latin-plist :foundry))
-                            'unspecified))
-              (cond
-               ((and fontset-owned fontset)
-                (set-face-attribute base-face frame :fontset fontset))
-               ((and (stringp base-fontset)
-                     (stringp (face-attribute base-face :fontset frame
-                                              nil)))
-                (set-face-attribute base-face frame :fontset
-                                    base-fontset))))))))
+               :weight (or (plist-get attrs :weight) 'unspecified)
+               :slant (or (plist-get attrs :slant) 'unspecified)
+               :width (or (plist-get attrs :width) 'unspecified)
+               :foundry (or diff-foundry 'unspecified))
+              (mbtype--set-owned-fontset
+               frame base-face (and fontset-owned fontset)
+               fallback-fontset))))))
     (setf (mbtype--state-fontsets state) (nreverse fontsets)
+          (mbtype--state-latin-specs state) (nreverse latin-specs)
           (mbtype--state-rescales state) (nreverse rescales))))
 
 (defun mbtype--ui-raw-baseline (frame state face attribute)
-  "Return the unmapped baseline ATTRIBUTE of FACE on FRAME."
+  "Return the unmapped baseline ATTRIBUTE of FACE on FRAME in STATE."
   (let ((slot (mbtype--ui-slot state face attribute)))
     (cond
-     ((and slot (not (eq (mbtype--slot-status slot) 'released)))
+     ((and slot (memq (mbtype--slot-status slot) '(observed owned)))
       (mbtype--slot-baseline slot))
      ((facep face) (face-attribute face attribute frame nil))
      (t 'unspecified))))
@@ -1608,33 +1795,21 @@ VISITED guards against cycles in face inheritance."
     (let ((val (mbtype--ui-raw-baseline frame state face attr)))
       (if (and val (not (eq val 'unspecified)))
           val
-        (let* ((inh (mbtype--ui-raw-baseline frame state face
-                                             :inherit))
-               (parents (cond
-                         ((or (null inh) (eq inh 'unspecified)) nil)
-                         ((symbolp inh) (list inh))
-                         ((listp inh) inh)))
-               (owned (mapcar #'cdr mbtype--category-faces))
+        (let* ((parents (mbtype--inherit-list
+                         (mbtype--ui-raw-baseline frame state face
+                                                  :inherit)))
                (seen (cons face visited)))
           (cl-some (lambda (parent)
-                     (unless (memq parent owned)
+                     (unless (rassq parent mbtype--category-faces)
                        (mbtype--ui-effective-baseline
                         frame state parent attr seen)))
                    parents))))))
 
 (defun mbtype--ui-baseline-style (frame state face)
-  "Return the style symbol matching FACE's baseline on FRAME."
-  (let* ((weight (mbtype--ui-effective-baseline frame state face
-                                                :weight))
-         (slant (mbtype--ui-effective-baseline frame state face
-                                               :slant))
-         (bold (memq weight mbtype--bold-weights))
-         (italic (memq slant mbtype--italic-slants)))
-    (cond
-     ((and bold italic) 'bold-italic)
-     (bold 'bold)
-     (italic 'italic)
-     (t 'regular))))
+  "Return the style matching FACE's baseline on FRAME in STATE."
+  (mbtype--style-from-attrs
+   (mbtype--ui-effective-baseline frame state face :weight)
+   (mbtype--ui-effective-baseline frame state face :slant)))
 
 (defun mbtype--prepend-inherit (own-face baseline)
   "Return a `:inherit' value placing OWN-FACE ahead of BASELINE."
@@ -1646,123 +1821,182 @@ VISITED guards against cycles in face inheritance."
     (cons own-face (remq own-face baseline)))
    (t own-face)))
 
-(defun mbtype--ui-inherits-non-mono-p (frame state face
+(defun mbtype--all-ui-face-alist ()
+  "Return combined user and adapter UI face category mappings."
+  (append (and (mbtype--valid-face-alist-p mbtype-ui-face-alist)
+               mbtype-ui-face-alist)
+          (cl-loop for entry in mbtype--ui-face-sources
+                   for var = (cdr entry)
+                   for val = (and (boundp var) (symbol-value var))
+                   when (mbtype--valid-face-alist-p val)
+                   append val)))
+
+(defun mbtype--reapply-ui-faces ()
+  "Reapply UI face mappings on eligible managed frames."
+  (when (and mbtype-mode (not mbtype--suspended))
+    (maphash (lambda (frame state)
+               (when (mbtype--frame-eligible-p frame)
+                 (mbtype--apply-ui-faces frame state)))
+             mbtype--frames)))
+
+;;;###autoload
+(defun mbtype-register-ui-faces (key variable)
+  "Register adapter UI face mapping VARIABLE under symbol KEY.
+VARIABLE must be a bound variable holding a valid (FACE . CATEGORY)
+alist.  Reapply UI faces on managed frames when `mbtype-mode' is on."
+  (unless (and (symbolp key) (not (booleanp key)))
+    (user-error "UI face registration key must be a symbol"))
+  (unless (and (symbolp variable) (not (booleanp variable))
+               (boundp variable)
+               (mbtype--valid-face-alist-p (symbol-value variable)))
+    (user-error "Invalid UI face category mapping"))
+  (let ((existing (assq key mbtype--ui-face-sources)))
+    (if existing
+        (setcdr existing variable)
+      (setq mbtype--ui-face-sources
+            (append mbtype--ui-face-sources
+                    (list (cons key variable))))))
+  (mbtype--reapply-ui-faces))
+
+;;;###autoload
+(defun mbtype-unregister-ui-faces (key)
+  "Remove adapter UI face mapping registered under KEY.
+Restore any still-owned attributes for removed faces on managed
+frames."
+  (when (assq key mbtype--ui-face-sources)
+    (setq mbtype--ui-face-sources
+          (assq-delete-all key mbtype--ui-face-sources))
+    (mbtype--reapply-ui-faces)))
+
+(defun mbtype--ui-inherits-non-mono-p (frame state face all
                                              &optional visited)
-  "Return non-nil if FACE inherits a non-monospace UI face on FRAME."
+  "Return non-nil if FACE inherits a non-monospace face on FRAME.
+Check STATE baselines against ALL configured UI mappings; VISITED
+guards against cycles."
   (when (and (facep face) (not (memq face visited)))
-    (let* ((inh (mbtype--ui-raw-baseline frame state face :inherit))
-           (parents (cond
-                     ((or (null inh) (eq inh 'unspecified)) nil)
-                     ((symbolp inh) (list inh))
-                     ((listp inh) inh)))
-           (seen (cons face visited)))
+    (let ((parents (mbtype--inherit-list
+                    (mbtype--ui-raw-baseline frame state face
+                                             :inherit)))
+          (seen (cons face visited)))
       (cl-some (lambda (parent)
-                 (let ((cat (alist-get parent mbtype-ui-face-alist)))
+                 (let ((cat (alist-get parent all)))
                    (or (and cat (not (eq cat 'monospace)))
                        (mbtype--ui-inherits-non-mono-p
-                        frame state parent seen))))
+                        frame state parent all seen))))
                parents))))
 
-(defun mbtype--desired-ui-faces ()
-  "Return deduplicated defined (FACE . CATEGORY) pairs to manage."
+(defun mbtype--desired-ui-faces (&optional all)
+  "Return deduplicated defined (FACE . CATEGORY) pairs from ALL."
   (let (result seen)
-    (dolist (entry mbtype-ui-face-alist)
+    (dolist (entry (or all (mbtype--all-ui-face-alist)))
       (let ((face (car entry))
             (category (cdr entry)))
-        (when (and (not (memq face mbtype--faces))
+        (when (and (not (memq face mbtype--core-faces))
                    (not (memq face seen))
                    (facep face))
           (push face seen)
           (push (cons face category) result))))
     (nreverse result)))
 
-(defun mbtype--apply-ui-face (frame state face category)
-  "Apply CATEGORY to UI FACE on FRAME using STATE."
+(defun mbtype--apply-ui-face (frame state face category all)
+  "Apply CATEGORY to UI FACE on FRAME using STATE and ALL mappings."
   (let* ((style (mbtype--ui-baseline-style frame state face))
+         (key (cons category style))
          (own-face (mbtype-category-face category style))
-         (latin-spec (mbtype--style-spec
-                      (mbtype--latin-option category) style))
-         (latin-res (mbtype--resolve-spec latin-spec frame))
-         (latin-plist (and latin-res (plist-get latin-res :spec)))
-         (own-fontset (alist-get (cons category style)
-                                 (mbtype--state-fontsets state)
+         (latin-plist (alist-get key (mbtype--state-latin-specs state)
                                  nil nil #'equal))
-         (guard-family
+         (own-fontset (alist-get key (mbtype--state-fontsets state)
+                                 nil nil #'equal))
+         (guard-mono
           (and (eq category 'monospace)
                (null latin-plist)
-               (mbtype--ui-inherits-non-mono-p frame state face)
-               (let ((df (face-attribute 'default :family frame)))
-                 (and (stringp df) df)))))
-    (if (not (or latin-plist own-fontset guard-family))
+               (or (mbtype--ui-inherits-non-mono-p
+                    frame state face all)
+                   (alist-get '(serif . regular)
+                              (mbtype--state-latin-specs state)
+                              nil nil #'equal)
+                   (alist-get '(serif . regular)
+                              (mbtype--state-fontsets state)
+                              nil nil #'equal)))))
+    (if (not (or latin-plist own-fontset guard-mono))
         (mbtype--restore-ui-face frame state face)
       (let* ((base-inh (mbtype--ui-raw-baseline frame state face
                                                 :inherit))
              (base-fam (mbtype--ui-raw-baseline frame state face
                                                 :family))
+             (base-fnd (mbtype--ui-raw-baseline frame state face
+                                                :foundry))
+             (lat-fam (plist-get latin-plist :family))
+             (lat-fnd (plist-get latin-plist :foundry))
              (desired
               (list
                (cons :inherit
-                     (and (or latin-plist own-fontset)
-                          (mbtype--prepend-inherit own-face
-                                                   base-inh)))
+                     (mbtype--prepend-inherit own-face base-inh))
                (cons :family
-                     (or guard-family
-                         (and (plist-get latin-plist :family)
-                              (not (eq base-fam 'unspecified))
-                              (plist-get latin-plist :family)))))))
-        (dolist (attr '(:weight :slant :width :foundry))
+                     (and lat-fam (not (eq base-fam 'unspecified))
+                          lat-fam))
+               (cons :foundry
+                     (cond
+                      ((and lat-fnd
+                            (or (not (eq base-fam 'unspecified))
+                                (not (eq base-fnd 'unspecified))))
+                       lat-fnd)
+                      ((and (or lat-fam
+                                (and guard-mono
+                                     (eq base-fam 'unspecified)))
+                            (not (eq base-fnd 'unspecified)))
+                       'unspecified))))))
+        (dolist (attr '(:weight :slant :width))
           (let ((base (mbtype--ui-raw-baseline frame state face attr))
                 (val (plist-get latin-plist attr)))
             (push (cons attr
                         (and val (not (eq base 'unspecified)) val))
                   desired)))
-        (dolist (attr mbtype--ui-attributes)
-          (when-let* ((slot (mbtype--ui-slot state face attr)))
-            (unless (eq (mbtype--slot-status slot) 'released)
-              (let ((value (alist-get attr desired)))
-                (cond
-                 (value (mbtype--write frame slot value))
-                 ((eq (mbtype--slot-status slot) 'owned)
-                  (mbtype--set frame slot
-                               (mbtype--slot-baseline slot))
-                  (setf (mbtype--slot-status slot) nil)))))))))))
+        (dolist (slot (gethash face (mbtype--state-ui-slots state)))
+          (unless (eq (mbtype--slot-status slot) 'released)
+            (if-let* ((value (alist-get (mbtype--slot-attribute slot)
+                                        desired)))
+                (mbtype--write-slot frame slot value)
+              (mbtype--restore-slot frame slot))))))))
 
 (defun mbtype--apply-ui-faces (frame state)
   "Reconcile configured UI and heading faces on FRAME using STATE."
-  (let ((desired (mbtype--desired-ui-faces))
-        existing)
-    (dolist (slot (mbtype--state-ui-slots state))
-      (cl-pushnew (mbtype--slot-face slot) existing :test #'eq))
-    (dolist (face existing)
-      (unless (assq face desired)
-        (mbtype--restore-ui-face frame state face)))
-    (setf (mbtype--state-ui-slots state)
-          (cl-remove-if
-           (lambda (slot)
-             (and (not (assq (mbtype--slot-face slot) desired))
-                  (null (mbtype--slot-status slot))))
-           (mbtype--state-ui-slots state)))
+  (let* ((all (mbtype--all-ui-face-alist))
+         (desired (mbtype--desired-ui-faces all))
+         (table (mbtype--state-ui-slots state))
+         removed)
+    ;; Detect external edits before restoring any removed UI faces.
+    (mbtype--check-ui-slots frame state)
+    (maphash (lambda (face _slots)
+               (unless (assq face desired)
+                 (push face removed)))
+             table)
+    (dolist (face removed)
+      (mbtype--restore-ui-face frame state face)
+      (remhash face table))
     (dolist (entry desired)
-      (mbtype--ensure-ui-slots state (car entry)))
-    (mbtype--check-slot-list frame state
-                             (mbtype--state-ui-slots state))
+      (let ((face (car entry)))
+        (unless (gethash face table)
+          (mbtype--ensure-ui-slots state face)
+          (mbtype--check-slot-list frame state
+                                   (gethash face table)))))
     (dolist (entry desired)
-      (mbtype--apply-ui-face frame state (car entry) (cdr entry)))))
+      (mbtype--apply-ui-face frame state (car entry) (cdr entry)
+                             all))))
 
-(defun mbtype--apply (frame)
+(defun mbtype--apply-frame (frame)
   "Apply typography to eligible FRAME, preserving external edits."
-  (let ((state (mbtype--state frame)))
-    (setf (mbtype--state-issues state) nil)
+  (let ((state (mbtype--frame-state frame)))
+    (setf (mbtype--state-notices state) nil)
     (mbtype--check-ownership frame state)
     (condition-case error
-        (let ((prepared (mbtype--prepare frame state)))
+        (let ((prepared (mbtype--prepare-frame frame state)))
           (dolist (plan (plist-get prepared :plans))
-            (apply #'mbtype--update-face frame state plan))
-          (mbtype--apply-categories
-           frame state (plist-get prepared :rescales))
+            (apply #'mbtype--update-core-face frame state plan))
+          (mbtype--apply-categories frame state prepared)
           (mbtype--apply-ui-faces frame state))
       ((error quit)
-       (mbtype--restore frame state)
+       (mbtype--restore-frame frame state)
        (mbtype--notice state "Application failed: %s"
                        (error-message-string error))
        (signal (car error) (cdr error))))))
@@ -1779,16 +2013,17 @@ VISITED guards against cycles in face inheritance."
 (defun mbtype--refresh-frames ()
   "Reconcile typography on existing frames."
   (maphash (lambda (frame state)
-             (unless (mbtype--eligible-p frame)
-               (mbtype--restore frame state)
+             (unless (mbtype--frame-eligible-p frame)
+               (mbtype--restore-frame frame state)
                (remhash frame mbtype--frames)))
            mbtype--frames)
   (dolist (frame (frame-list))
-    (when (mbtype--eligible-p frame)
-      (mbtype--apply frame)))
+    (when (mbtype--frame-eligible-p frame)
+      (mbtype--apply-frame frame)))
   (mbtype--sync-rescales)
   (mbtype--refresh-prose-buffers)
-  (run-hooks 'mbtype-after-refresh-hook))
+  (let ((mbtype--suspended nil))
+    (run-hooks 'mbtype-after-refresh-hook)))
 
 ;;;###autoload
 (defun mbtype-refresh ()
@@ -1796,41 +2031,38 @@ VISITED guards against cycles in face inheritance."
 Keep externally changed attributes until the next mode enable cycle.
 When the mode is disabled, do not change appearance."
   (interactive)
-  (mbtype--validate-options)
-  (if mbtype-mode
-      (unless mbtype--theme-changing
-        (mbtype--refresh-frames))
-    (when (called-interactively-p 'interactive)
-      (message "MBType mode is disabled"))))
+  (if (not mbtype-mode)
+      (when (called-interactively-p 'interactive)
+        (message "MBType mode is disabled"))
+    (unless mbtype--suspended
+      (mbtype--validate-options)
+      (mbtype--refresh-frames))))
 
 (defun mbtype--after-load (_file)
   "Apply newly defined UI faces on managed frames after library load."
-  (when (and mbtype-mode (not mbtype--theme-changing)
-             mbtype-ui-face-alist)
-    (let ((desired (mbtype--desired-ui-faces)))
-      (when desired
-        (maphash
-         (lambda (frame state)
-           (when (and (mbtype--eligible-p frame)
-                      (cl-some
-                       (lambda (entry)
-                         (not (mbtype--ui-slot state (car entry)
-                                               :inherit)))
-                       desired))
+  (when (and mbtype-mode (not mbtype--suspended))
+    (when-let* ((desired (mbtype--desired-ui-faces)))
+      (maphash
+       (lambda (frame state)
+         (let ((table (mbtype--state-ui-slots state)))
+           (when (and (mbtype--frame-eligible-p frame)
+                      (cl-some (lambda (entry)
+                                 (not (gethash (car entry) table)))
+                               desired))
              (condition-case error
                  (mbtype--apply-ui-faces frame state)
                (error
                 (message "MBType: %s"
-                         (error-message-string error))))))
-         mbtype--frames)))))
+                         (error-message-string error)))))))
+       mbtype--frames))))
 
 (defun mbtype--new-frame (frame)
   "Set up FRAME without changing other frames."
-  (when (and mbtype-mode (not mbtype--theme-changing)
-             (mbtype--eligible-p frame))
+  (when (and mbtype-mode (not mbtype--suspended)
+             (mbtype--frame-eligible-p frame))
     (condition-case error
         (progn
-          (mbtype--apply frame)
+          (mbtype--apply-frame frame)
           (mbtype--sync-rescales))
       (error
        (message "MBType: %s" (error-message-string error))))))
@@ -1840,40 +2072,65 @@ When the mode is disabled, do not change appearance."
   (remhash frame mbtype--frames)
   (mbtype--sync-rescales))
 
-(defun mbtype--around-theme (function &rest arguments)
-  "Run theme FUNCTION with ARGUMENTS outside owned face settings."
-  (if (or (not mbtype-mode) mbtype--theme-changing)
+;;;###autoload
+(defun mbtype-call-suspended (function &rest arguments)
+  "Run FUNCTION with ARGUMENTS while MBType ownership is suspended.
+Temporarily withdraw still-owned attributes, rescales, and global
+remappings, invoke FUNCTION, then recapture fresh baselines and
+reapply typography when `mbtype-mode' remains enabled."
+  (if (or (not mbtype-mode) mbtype--suspended)
       (apply function arguments)
-    (let ((mbtype--theme-changing t))
-      (mbtype--remove-remappings)
-      (maphash #'mbtype--restore mbtype--frames)
-      (mbtype--sync-rescales)
+    (let ((mbtype--suspended t))
       (unwind-protect
-          (apply function arguments)
+          (progn
+            (mbtype--remove-remappings)
+            (maphash #'mbtype--restore-frame mbtype--frames)
+            (mbtype--sync-rescales)
+            (apply function arguments))
         (when mbtype-mode
-          ;; Cleanup must not mask an error from the theme operation.
+          ;; Cleanup must not mask an error from the wrapped call.
           (condition-case error
               (progn
-                (mbtype--refresh-frames)
-                (mbtype--install-remappings))
+                (mbtype--install-remappings)
+                (mbtype--refresh-frames))
             (error
              (message "MBType: %s"
                       (error-message-string error)))))))))
+
+;;;###autoload
+(defun mbtype-rebase ()
+  "Recapture baselines and reapply MBType on managed frames.
+Use this after external face updates that bypass `enable-theme'.
+Unlike `mbtype-refresh', this clears previously released-slot state
+so updated faces become fresh baselines."
+  (interactive)
+  (if (not mbtype-mode)
+      (when (called-interactively-p 'interactive)
+        (message "MBType mode is disabled"))
+    (unless mbtype--suspended
+      (mbtype--validate-options)
+      (mbtype-call-suspended #'clrhash mbtype--frames))))
 
 (defun mbtype--disable ()
   "Remove active typography and lifecycle registrations."
   (remove-hook 'after-load-functions #'mbtype--after-load)
   (remove-hook 'after-make-frame-functions #'mbtype--new-frame)
   (remove-hook 'delete-frame-functions #'mbtype--delete-frame)
-  (advice-remove 'enable-theme #'mbtype--around-theme)
-  (advice-remove 'disable-theme #'mbtype--around-theme)
+  (advice-remove 'enable-theme #'mbtype-call-suspended)
+  (advice-remove 'disable-theme #'mbtype-call-suspended)
+  (advice-remove 'face-remap-add-relative
+                 #'mbtype--detach-local-remappings)
+  (advice-remove 'face-remap-set-base
+                 #'mbtype--detach-local-remappings)
+  (advice-remove 'face-remap-reset-base
+                 #'mbtype--detach-local-remappings)
   (mbtype--remove-remappings)
   (let (failure)
     (maphash
      (lambda (frame state)
        (condition-case error
            (progn
-             (mbtype--restore frame state)
+             (mbtype--restore-frame frame state)
              (remhash frame mbtype--frames))
          (error (unless failure (setq failure error)))))
      mbtype--frames)
@@ -1892,14 +2149,21 @@ Disabling restores still-owned settings and preserves later edits."
       (mbtype--disable)
     (condition-case error
         (progn
-          (mbtype-refresh)
+          (mbtype--validate-options)
+          (advice-add 'face-remap-add-relative :before
+                      #'mbtype--detach-local-remappings)
+          (advice-add 'face-remap-set-base :before
+                      #'mbtype--detach-local-remappings)
+          (advice-add 'face-remap-reset-base :before
+                      #'mbtype--detach-local-remappings)
           (mbtype--install-remappings)
+          (mbtype--refresh-frames)
           (add-hook 'after-load-functions #'mbtype--after-load)
           (add-hook 'after-make-frame-functions
                     #'mbtype--new-frame 90)
           (add-hook 'delete-frame-functions #'mbtype--delete-frame)
-          (advice-add 'enable-theme :around #'mbtype--around-theme)
-          (advice-add 'disable-theme :around #'mbtype--around-theme))
+          (advice-add 'enable-theme :around #'mbtype-call-suspended)
+          (advice-add 'disable-theme :around #'mbtype-call-suspended))
       ((error quit)
        (setq mbtype-mode nil)
        (condition-case cleanup
@@ -1912,37 +2176,27 @@ Disabling restores still-owned settings and preserves later edits."
 
 (defun mbtype--remove-prose ()
   "Remove `mbtype-prose-mode' remappings from the current buffer."
-  (dolist (cookie mbtype--prose-cookies)
-    (face-remap-remove-relative cookie))
+  (mapc #'face-remap-remove-relative mbtype--prose-cookies)
   (setq mbtype--prose-cookies nil))
 
 (defun mbtype--apply-prose ()
   "Install `mbtype-prose-mode' remappings in the current buffer."
-  (unless (or (null mbtype-prose-height)
-              (and (numberp mbtype-prose-height)
-                   (> mbtype-prose-height 0)))
-    (user-error "Prose height must be nil or a positive number"))
+  (mbtype--validate-prose-height)
   (mbtype--remove-prose)
-  (let ((cookies nil))
-    (push (if mbtype-prose-height
-              (face-remap-add-relative
-               'default 'mbtype-serif-face
-               (list :height mbtype-prose-height))
-            (face-remap-add-relative 'default 'mbtype-serif-face))
-          cookies)
-    (push (face-remap-add-relative 'variable-pitch 'mbtype-serif-face)
-          cookies)
-    (push (face-remap-add-relative 'bold 'mbtype-serif-bold-face)
-          cookies)
-    (push (face-remap-add-relative 'italic 'mbtype-serif-italic-face)
-          cookies)
-    (push (face-remap-add-relative
-           'bold-italic 'mbtype-serif-bold-italic-face)
-          cookies)
-    (push (face-remap-add-relative
-           'fixed-pitch 'mbtype-monospace-face '(:height 1.0))
-          cookies)
-    (setq mbtype--prose-cookies (nreverse cookies))))
+  (setq mbtype--prose-cookies
+        (list
+         (if mbtype-prose-height
+             (face-remap-add-relative
+              'default 'mbtype-serif-face
+              (list :height (float mbtype-prose-height)))
+           (face-remap-add-relative 'default 'mbtype-serif-face))
+         (face-remap-add-relative 'variable-pitch 'mbtype-serif-face)
+         (face-remap-add-relative 'bold 'mbtype-serif-bold-face)
+         (face-remap-add-relative 'italic 'mbtype-serif-italic-face)
+         (face-remap-add-relative
+          'bold-italic 'mbtype-serif-bold-italic-face)
+         (face-remap-add-relative
+          'fixed-pitch 'mbtype-monospace-face))))
 
 ;;;###autoload
 (define-minor-mode mbtype-prose-mode
@@ -1985,47 +2239,56 @@ Disabling restores only this buffer."
   (cond
    ((null faces) nil)
    ((symbolp faces) (list faces))
+   ((mbtype--plist-p faces)
+    (mbtype--flatten-faces (plist-get faces :inherit)))
    ((and (consp faces) (keywordp (car faces))) nil)
-   ((listp faces)
+   ((proper-list-p faces)
     (apply #'append (mapcar #'mbtype--flatten-faces faces)))))
 
-(defun mbtype--face-category-from-inherit (face frame)
-  "Return (CATEGORY . STYLE) inherited by FACE on FRAME, or nil."
-  (when (facep face)
-    (let* ((inh (face-attribute face :inherit frame nil))
-           (parents (cond
-                     ((or (null inh) (eq inh 'unspecified)) nil)
-                     ((symbolp inh) (list inh))
-                     ((listp inh) inh))))
-      (cl-some (lambda (parent)
-                 (car (rassq parent mbtype--category-faces)))
-               parents))))
+(defun mbtype--expand-inherited-faces (faces frame &optional visited)
+  "Return FACES and their transitively inherited parents on FRAME.
+VISITED guards against inheritance cycles."
+  (let (result)
+    (dolist (face faces)
+      (when (and (facep face) (not (memq face visited)))
+        (push face visited)
+        (push face result)
+        (dolist (parent (mbtype--expand-inherited-faces
+                         (mbtype--inherit-list
+                          (face-attribute face :inherit frame nil))
+                         frame visited))
+          (unless (memq parent result)
+            (push parent visited)
+            (push parent result)))))
+    (nreverse result)))
 
 (defun mbtype--category-context (faces &optional frame)
   "Infer (CATEGORY . STYLE) active for FACES on FRAME."
   (let* ((frame (or frame (selected-frame)))
          (flat (mbtype--flatten-faces faces))
+         (all (mbtype--expand-inherited-faces flat frame))
          (expanded
-          (apply #'append
-                 (mapcar (lambda (face)
-                           (let ((mapped (assq face
-                                               face-remapping-alist)))
-                             (if mapped
-                                 (mbtype--flatten-faces (cdr mapped))
-                               (list face))))
-                         flat)))
+          (mbtype--expand-inherited-faces
+           (apply #'append
+                  (mapcar (lambda (face)
+                            (let ((mapped
+                                   (assq face face-remapping-alist)))
+                              (if mapped
+                                  (mbtype--flatten-faces (cdr mapped))
+                                (list face))))
+                          all))
+           frame))
          (direct
-          (or (cl-some (lambda (face)
-                         (car (rassq face mbtype--category-faces)))
-                       expanded)
-              (cl-some (lambda (face)
-                         (mbtype--face-category-from-inherit
-                          face frame))
-                       flat))))
+          (cl-some (lambda (face)
+                     (car (rassq face mbtype--category-faces)))
+                   expanded)))
     (if direct
         direct
-      (let* ((def-map (mbtype--flatten-faces
-                       (cdr (assq 'default face-remapping-alist))))
+      (let* ((def-map
+              (mbtype--expand-inherited-faces
+               (mbtype--flatten-faces
+                (cdr (assq 'default face-remapping-alist)))
+               frame))
              (base-cat
               (or (cl-some (lambda (face)
                              (caar (rassq face
@@ -2034,11 +2297,11 @@ Disabling restores only this buffer."
                   'monospace))
              (style
               (cond
-               ((memq 'bold-italic flat) 'bold-italic)
-               ((and (memq 'bold flat) (memq 'italic flat))
+               ((memq 'bold-italic all) 'bold-italic)
+               ((and (memq 'bold all) (memq 'italic all))
                 'bold-italic)
-               ((memq 'italic flat) 'italic)
-               ((memq 'bold flat) 'bold)
+               ((memq 'italic all) 'italic)
+               ((memq 'bold all) 'bold)
                (t 'regular))))
         (cons base-cat style)))))
 
@@ -2054,29 +2317,40 @@ Disabling restores only this buffer."
        ((eq script 'emoji) 'emoji)
        ((eq script 'symbol) 'symbols)))))
 
-(defun mbtype--spec-family-match-p (family spec)
-  "Return non-nil if observed FAMILY matches normalized SPEC."
+(defun mbtype--spec-family-match-p (family spec frame)
+  "Return non-nil if observed FAMILY matches SPEC on FRAME.
+Check both the configured family name and its resolved canonical
+family alias on FRAME."
   (when-let* ((candidate (plist-get spec :family)))
-    (string-equal-ignore-case family candidate)))
+    (or (string-equal-ignore-case family candidate)
+        (when-let* ((resolved (and frame
+                                   (mbtype--resolve-spec spec frame)))
+                    (entity (plist-get resolved :entity))
+                    (canonical (font-get entity :family)))
+          (string-equal-ignore-case
+           family (symbol-name canonical))))))
 
-(defun mbtype--match-candidates (family candidates label)
-  "Describe if FAMILY matches one of normalized CANDIDATES for LABEL."
+(defun mbtype--match-candidates (family candidates label frame)
+  "Describe if FAMILY matches CANDIDATES for LABEL on FRAME."
   (when candidates
-    (let ((index (cl-position family candidates
-                              :test #'mbtype--spec-family-match-p)))
+    (let ((index (cl-position
+                  family candidates
+                  :test (lambda (fam spec)
+                          (mbtype--spec-family-match-p
+                           fam spec frame)))))
       (cond
        ((eql index 0) (format "Matches %s primary" label))
        (index (format "Matches %s fallback %d" label index))))))
 
-(defun mbtype--describe-match (family target category style character)
-  "Describe how observed FAMILY matches TARGET for CATEGORY/STYLE."
+(defun mbtype--describe-match (family target category style
+                                      character frame)
+  "Describe how FAMILY matches TARGET for CHARACTER on FRAME.
+CATEGORY and STYLE select the active role configuration."
   (cond
    ((eq target 'override)
     (when-let* ((entry (mbtype--character-override-entry character))
-                (raw (mbtype--override-specs (cdr entry)))
-                (cands (delq nil (mapcar #'mbtype--normalize-spec
-                                         raw))))
-      (mbtype--match-candidates family cands "override")))
+                (cands (mbtype--override-candidates (cdr entry))))
+      (mbtype--match-candidates family cands "override" frame)))
    ((eq target 'shared)
     (when (proper-list-p mbtype-han-font-priority)
       (cl-some (lambda (language)
@@ -2086,32 +2360,33 @@ Disabling restores only this buffer."
                           (cands (mbtype--role-candidates
                                   (car opts) (cdr opts) style)))
                      (mbtype--match-candidates
-                      family cands (mbtype--language-label
-                                    language)))))
+                      family cands (mbtype--symbol-label language)
+                      frame))))
                mbtype-han-font-priority)))
    ((memq target mbtype--cjk-languages)
     (let* ((opts (mbtype--language-options category target))
            (cands (mbtype--role-candidates
                    (car opts) (cdr opts) style)))
       (mbtype--match-candidates
-       family cands (mbtype--language-label target))))
+       family cands (mbtype--symbol-label target) frame)))
    ((eq target 'symbols)
     (mbtype--match-candidates
      family
      (mbtype--role-candidates
       mbtype-symbols-font mbtype-symbols-fallbacks style)
-     "Symbols"))
+     "Symbols" frame))
    ((eq target 'emoji)
     (mbtype--match-candidates
      family
      (mbtype--role-candidates
       mbtype-emoji-font mbtype-emoji-fallbacks style)
-     "Emoji"))
+     "Emoji" frame))
    (t
-    (when-let* ((latin (mbtype--style-spec
-                        (mbtype--latin-option category) style)))
-      (mbtype--match-candidates
-       family (list latin) (mbtype--category-label category))))))
+    (mbtype--match-candidates
+     family
+     (mbtype--role-candidates (mbtype--latin-option category)
+                              nil style)
+     (mbtype--symbol-label category) frame))))
 
 (defun mbtype--format-specs (specs)
   "Return compact display names for resolved SPECS."
@@ -2150,13 +2425,11 @@ Glyph advance is an isolated font metric, not composition width."
          (override (mbtype--character-override-entry character))
          (override-res
           (and graphic override
-               (let* ((raw (mbtype--override-specs (cdr override)))
-                      (cands (delq nil
-                                   (mapcar #'mbtype--normalize-spec
-                                           raw))))
-                 (plist-get (mbtype--resolve-list
-                             cands frame "override")
-                            :specs))))
+               (plist-get (mbtype--resolve-candidates
+                           (mbtype--override-candidates
+                            (cdr override))
+                           frame "override")
+                          :specs)))
          (buffer-name (buffer-name)))
     (with-help-window "*MBType*"
       (princ (format "Buffer: %s\nFrame: %s\n" buffer-name
@@ -2182,13 +2455,17 @@ Glyph advance is an isolated font metric, not composition width."
             (let* ((family (symbol-name (font-get font :family)))
                    (target (mbtype--target-for-char character))
                    (match (mbtype--describe-match
-                           family target category style character)))
+                           family target category style
+                           character frame)))
               (cond
                ((and (eq target 'shared)
                      (null mbtype-han-font-priority))
                 (princ "Shared Han selection: native\n"))
                (match
-                (princ (concat match "\n"))))))
+                (princ (concat match "\n")))
+               (t
+                (princ
+                 "Observed font: outside configured candidates\n")))))
         (princ (if graphic "Actual font: unavailable\n"
                  "Actual font: controlled by the terminal\n")))
       (when glyph
@@ -2205,7 +2482,7 @@ Glyph advance is an isolated font metric, not composition width."
                        (mbtype--format-specs
                         (alist-get 'shared resolved)))))
       (dolist (language mbtype--cjk-languages)
-        (let* ((label (mbtype--language-label language))
+        (let* ((label (mbtype--symbol-label language))
                (options (mbtype--language-options category language)))
           (princ (format "%s choice: %S; fallbacks: %S\n"
                          label (car options) (cdr options)))
@@ -2214,27 +2491,27 @@ Glyph advance is an isolated font metric, not composition width."
                            label
                            (mbtype--format-specs
                             (alist-get language resolved)))))))
-      (when mbtype-symbols-font
-        (princ (format "Symbols choice: %S; fallbacks: %S\n"
-                       mbtype-symbols-font mbtype-symbols-fallbacks))
-        (when graphic
-          (princ (format "Available Symbols candidates: %S\n"
-                         (mbtype--format-specs
-                          (alist-get 'symbols resolved))))))
-      (when mbtype-emoji-font
-        (princ (format "Emoji choice: %S; fallbacks: %S\n"
-                       mbtype-emoji-font mbtype-emoji-fallbacks))
-        (when graphic
-          (princ (format "Available Emoji candidates: %S\n"
-                         (mbtype--format-specs
-                          (alist-get 'emoji resolved))))))
+      (pcase-dolist
+          (`(,label ,key ,choice ,fallbacks)
+           (list (list "Symbols" 'symbols
+                       mbtype-symbols-font mbtype-symbols-fallbacks)
+                 (list "Emoji" 'emoji
+                       mbtype-emoji-font mbtype-emoji-fallbacks)))
+        (when choice
+          (princ (format "%s choice: %S; fallbacks: %S\n"
+                         label choice fallbacks))
+          (when graphic
+            (princ (format "Available %s candidates: %S\n"
+                           label
+                           (mbtype--format-specs
+                            (alist-get key resolved)))))))
       (when override
         (princ (format "Character override: %S\n" override))
         (when graphic
           (princ (format "Available override candidates: %S\n"
                          (mbtype--format-specs override-res)))))
-      (dolist (issue (and state (mbtype--state-issues state)))
-        (princ (concat "\n" issue "\n"))))))
+      (dolist (notice (and state (mbtype--state-notices state)))
+        (princ (concat "\n" notice "\n"))))))
 
 (provide 'mbtype)
 ;;; mbtype.el ends here
