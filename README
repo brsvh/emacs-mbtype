@@ -16,14 +16,21 @@ this file.  If not, see <https://www.gnu.org/licenses/>.
 
 * mbtype
 
-Emacs typography for [[https://mbtype.com][MB Type Library fonts]].
-Requires Emacs 29.1 or later.
+Emacs typography for [[https://mbtype.com][MB Type Library fonts]] and
+CJK companions.  Requires Emacs 29.1 or later.
 
 ** Installation
 
-Purchase and install the MB Type fonts you want to use.
+*** Fonts
 
-Add ~src/~ to ~load-path~:
+MBType configures fonts that are already installed on your system; it
+does not bundle or download fonts.  Purchase and install the MB Type
+fonts you want to use, along with any CJK companion fonts you prefer.
+Missing fonts are skipped safely.
+
+*** Emacs Lisp
+
+Add ~src/~ to ~load-path~ and load ~mbtype~:
 
 #+begin_src emacs-lisp
 (add-to-list 'load-path "/path/to/emacs-mbtype/src/")
@@ -32,10 +39,11 @@ Add ~src/~ to ~load-path~:
 
 *** Nix
 
-Run ~nix run . -- -Q~ for an Emacs with MBType available.
+Try MBType in a clean Emacs with ~nix run . -- -Q~, or build the
+package with ~nix build~.
 
-Build with ~nix build~.  For an Emacs installation, apply ~overlays.default~
-to Nixpkgs and include ~mbtype~:
+To install it in your Emacs configuration, apply ~overlays.default~ to
+Nixpkgs and include ~mbtype~:
 
 #+begin_src nix
 (pkgs.emacsPackagesFor pkgs.emacs).emacsWithPackages (
@@ -47,197 +55,222 @@ to Nixpkgs and include ~mbtype~:
 
 ** Usage
 
-Loading ~mbtype~ does not change any faces or fontsets.  Enable
-~mbtype-mode~ to apply Latin and CJK typography across font categories
-on eligible graphical frames; disabling it restores still-owned face
-attributes, remappings, and rescale entries while keeping later edits
-made outside MBType.
+Loading ~mbtype~ makes no visual changes.  Enable ~mbtype-mode~ to
+apply typography on eligible graphical frames.  Disabling it restores
+still-owned face attributes, remappings, and rescale entries while
+preserving edits made outside MBType.
 
 #+begin_src emacs-lisp
 (require 'mbtype)
 (setopt mbtype-monospace-font "Triplicate A Code"
         mbtype-han-font-priority '(chinese japanese korean))
 (mbtype-mode 1)
-;; Optional: enable Serif prose or Org typography in selected buffers.
+
+;; Optional: Serif prose and Org buffer typography.
 (add-hook 'text-mode-hook #'mbtype-prose-mode)
 (add-hook 'org-mode-hook #'mbtype-org-mode)
 #+end_src
 
-Changes to user options take effect after ~M-x mbtype-refresh~ or the
-next enable cycle.  Missing fonts are skipped, custom named fontsets
-are retained, private-use icon fonts are left intact, and terminal
-frames are untouched.
+After changing user options, run ~M-x mbtype-refresh~ (or re-enable
+~mbtype-mode~) to apply them.  Custom named fontsets, private-use icon
+fonts, and terminal frames are left untouched.
 
-*** Commands
+** Commands
 
-- ~mbtype-mode~: global minor mode managing ~default~, ~fixed-pitch~,
-  global emphasis fontset remappings, owned category faces, mapped
-  native UI and heading faces (~mbtype-ui-face-alist~), and owned
-  rescale entries on eligible graphical frames, including new frames,
-  delayed library loads, and theme changes.
-- ~mbtype-prose-mode~: buffer-local minor mode remapping prose body
-  text and emphasis in the current buffer to Serif while keeping inline
-  ~fixed-pitch~ text in Monospace scaled to follow prose size.
-  Disabling affects only the current buffer.
-- ~mbtype-org-mode~ (in ~mbtype-org~): buffer-local minor mode for Org
-  buffers.  Maps Org headings to Sans, quotes and optional body prose
-  (delegating to ~mbtype-prose-mode~) to Serif, inline code, source
-  blocks, and plain text tables to Monospace scaled with prose size,
-  and tags and task keywords to Caps while keeping emphasized text
-  inside tables and blocks Monospace.  Disabling restores only the
-  current buffer.
-- ~mbtype-modus-mode~ (in ~mbtype-modus~): global minor mode rebasing
-  MBType typography after the Modus Themes after-load hook finishes.
-- ~mbtype-vertico-mode~ (in ~mbtype-vertico~): global minor mode
-  mapping ~vertico-group-title~ to Caps while keeping candidates and
-  minibuffer input on ordinary letterforms.
-- ~mbtype-transient-mode~ (in ~mbtype-transient~): global minor mode
-  mapping ~transient-heading~ to Sans while keeping keys and suffixes
-  on ordinary letterforms.
-- ~mbtype-doom-modeline-mode~ (in ~mbtype-doom-modeline~): global minor
-  mode refreshing ~doom-modeline~ font height cache and bars after
-  MBType changes while preserving icon fonts.
-- ~mbtype-spacious-padding-mode~ (in ~mbtype-spacious-padding~): global
-  minor mode coordinating MBType ownership around
+- ~mbtype-mode~ :: Global minor mode managing ~default~, ~fixed-pitch~,
+  baseline emphasis fontsets, MBType category faces, mapped UI and
+  heading faces (~mbtype-ui-face-alist~), and rescale entries across
+  graphical frames, new frames, delayed library loads, and theme
+  switches.
+- ~mbtype-prose-mode~ :: Buffer-local minor mode remapping body text
+  and emphasis to Serif while keeping inline ~fixed-pitch~ in Monospace
+  scaled with the prose size.
+- ~mbtype-org-mode~ (in ~mbtype-org~) :: Buffer-local minor mode for
+  Org buffers.  Maps headings to Sans, quotes and optional body prose
+  (via ~mbtype-prose-mode~) to Serif, inline code, source blocks, and
+  plain text tables to Monospace, and tags and task keywords to Caps,
+  while keeping emphasized text inside tables and blocks Monospace.
+- ~mbtype-refresh~ :: Reapply updated options, prose heights, and frame
+  scope while ~mbtype-mode~ is active, then run
+  ~mbtype-after-refresh-hook~.
+- ~mbtype-rebase~ :: Clear released-slot state, recapture fresh
+  baselines, and reapply MBType on managed frames after external face
+  changes that bypass ~enable-theme~.
+- ~mbtype-describe-at-point~ :: Open a ~*MBType*~ help buffer showing
+  mode status, active category and style, actual font and script at
+  point, isolated glyph advance, Han priority, available candidates,
+  character overrides, and notices.
+
+*** Optional package adapters
+
+Each adapter lives in its own feature within the ~mbtype~ package, does
+nothing on load, and tolerates an absent or lazily loaded target
+package.
+
+- ~mbtype-modus-mode~ (in ~mbtype-modus~) :: Global minor mode that
+  rebases MBType after ~modus-themes-after-load-theme-hook~ runs.
+- ~mbtype-vertico-mode~ (in ~mbtype-vertico~) :: Global minor mode that
+  maps ~vertico-group-title~ to Caps while leaving candidates and
+  minibuffer input unchanged.
+- ~mbtype-transient-mode~ (in ~mbtype-transient~) :: Global minor mode
+  that maps ~transient-heading~ to Sans while leaving keys and suffixes
+  unchanged.
+- ~mbtype-doom-modeline-mode~ (in ~mbtype-doom-modeline~) :: Global
+  minor mode that refreshes ~doom-modeline~ font-height caches and bars
+  after MBType changes and on new graphical frames, preserving icon
+  fonts.
+- ~mbtype-spacious-padding-mode~ (in ~mbtype-spacious-padding~) ::
+  Global minor mode that suspends MBType ownership around
   ~spacious-padding-set-faces~ and
   ~spacious-padding-unset-invisible-dividers~ so padding boxes and
-  typography coexist across enable and disable.
-- ~mbtype-org-modern-mode~ (in ~mbtype-org-modern~): global minor mode
-  mapping ~org-modern~ badges and block labels to Caps and Monospace
-  while preserving ~org-modern-label~ decoration and
+  typography coexist.
+- ~mbtype-org-modern-mode~ (in ~mbtype-org-modern~) :: Global minor
+  mode that maps ~org-modern~ badges and block labels to Caps and
+  Monospace while preserving ~org-modern-label~ and
   ~org-modern-symbol~.
-- ~mbtype-refresh~: apply updated options, prose buffer heights, and
-  frame scope while ~mbtype-mode~ is enabled, then run
-  ~mbtype-after-refresh-hook~.
-- ~mbtype-rebase~: clear released-slot state, recapture fresh baselines,
-  and reapply MBType on managed frames after external face updates that
-  bypass ~enable-theme~.
-- ~mbtype-describe-at-point~: open a ~*MBType*~ help buffer showing
-  mode and prose status, the active category and style, actual font at
-  point, script, isolated glyph advance, requested Han priority,
-  available candidates, active character overrides, and recorded
-  notices.
 
-*** Functions
+** Functions
 
-- ~mbtype-category-face CATEGORY &optional STYLE~: return the owned
+Public Lisp helpers for extensions and custom configurations:
+
+- ~mbtype-category-face CATEGORY &optional STYLE~ :: Return the owned
   MBType face symbol for ~CATEGORY~ (~monospace~, ~sans~, ~serif~, or
   ~caps~) and ~STYLE~ (~regular~, ~bold~, ~italic~, or ~bold-italic~).
-- ~mbtype-category-fontset CATEGORY &optional STYLE FRAME~: return the
-  active MBType-owned fontset name for ~CATEGORY~ and ~STYLE~ on
-  ~FRAME~, or ~nil~ if unmanaged or not applicable.
-- ~mbtype-face-style FACE &optional FRAME~: return the MBType style
+- ~mbtype-category-fontset CATEGORY &optional STYLE FRAME~ :: Return
+  the active MBType fontset name for ~CATEGORY~ and ~STYLE~ on ~FRAME~,
+  or ~nil~ when unmanaged.
+- ~mbtype-face-style FACE &optional FRAME~ :: Return the MBType style
   symbol matching ~FACE~ on ~FRAME~.
-- ~mbtype-remap-faces ALIST &optional FRAME~: remap faces in ~ALIST~ to
-  MBType categories in the current buffer and return the remapping
+- ~mbtype-remap-faces ALIST &optional FRAME~ :: Remap faces in ~ALIST~
+  to MBType categories in the current buffer and return the remapping
   cookies.
-- ~mbtype-register-ui-faces KEY VARIABLE~ and
-  ~mbtype-unregister-ui-faces KEY~: register or remove an adapter-owned
-  ~(FACE . CATEGORY)~ variable without modifying ~mbtype-ui-face-alist~.
-- ~mbtype-call-suspended FUNCTION &rest ARGUMENTS~: invoke ~FUNCTION~
-  while owned MBType attributes are suspended, then recapture baselines
-  and reapply.
+- ~mbtype-register-ui-faces KEY VARIABLE~ :: Register an adapter-owned
+  ~(FACE . CATEGORY)~ variable under ~KEY~ without modifying
+  ~mbtype-ui-face-alist~.
+- ~mbtype-unregister-ui-faces KEY~ :: Remove the UI face source
+  registered under ~KEY~ and restore still-owned attributes.
+- ~mbtype-call-suspended FUNCTION &rest ARGUMENTS~ :: Call ~FUNCTION~
+  with ~ARGUMENTS~ while MBType ownership is suspended, then recapture
+  baselines and reapply.
 
-*** User options
+** User options
 
-Role font options accept ~nil~ (disable), a font family string, or a
-property list with keys ~:family~, ~:weight~, ~:slant~, ~:width~,
-~:foundry~, ~:scale~, ~:fallbacks~, and optional per-style overrides
-~:regular~, ~:bold~, ~:italic~, and ~:bold-italic~.  Setting a
-language's primary option to ~nil~ disables that language and its
-fallback list for that category.
+*** Font specifications
 
-- Monospace: ~mbtype-monospace-font~ (default ~"Triplicate A Code"~;
-  applies only ~:family~ on ~default~ and ~fixed-pitch~ to preserve
-  baseline weight, slant, and width, while category and baseline
-  emphasis faces apply all specified attributes),
-  ~mbtype-chinese-monospace-font~ (default ~寒蝉锦书宋Text~ Regular,
-  ~寒蝉锦书宋~ Bold, upright ~LXGW WenKai Mono GB~ Regular/Medium
-  emphasis with ~LXGW WenKai Mono~ fallbacks),
-  ~mbtype-chinese-monospace-fallbacks~ (default
-  ~'("LXGW Neo ZhiSong" "LXGW WenKai Mono GB" "LXGW WenKai Mono")~),
-  ~mbtype-japanese-monospace-font~ (default ~寒蝉锦书明朝JP~
-  Regular/Bold, upright ~Klee~ Medium/SemiBold emphasis with
-  ~Fusion Kai J~ fallback), ~mbtype-japanese-monospace-fallbacks~
-  (default ~'("GenYoMin2 JP" "Fusion Kai J")~),
-  ~mbtype-korean-monospace-font~ (default ~KoPubBatang~ Medium/Bold,
-  upright ~LXGW WenKai Mono KR~ Regular/Medium emphasis), and
-  ~mbtype-korean-monospace-fallbacks~ (default
-  ~'("MaruBuri" "LXGW WenKai Mono KR")~).
-- Sans: ~mbtype-sans-font~ (default ~Concourse 4~ with ~semi-bold~ for
-  bold styles), ~mbtype-chinese-sans-font~ (default ~LXGW 975 Hei SC~
-  Regular/Bold, upright ~ChillRoundF~ Regular/Bold emphasis),
-  ~mbtype-chinese-sans-fallbacks~ (default
-  ~'("LXGW Neo XiHei Screen")~), ~mbtype-japanese-sans-font~ (default
-  ~GenKiGothic2 JP~ Regular/Bold, upright ~GenSenRounded2 JP~
-  Regular/Bold emphasis), ~mbtype-japanese-sans-fallbacks~ (default
-  ~'("GenYoGothic2 JP")~), ~mbtype-korean-sans-font~ (default
-  ~KoPubDotum~ Medium/Bold, upright ~조선굴림체~ emphasis), and
-  ~mbtype-korean-sans-fallbacks~ (default ~'("NanumSquare Neo")~).
-- Serif: ~mbtype-serif-font~ (default ~"Equity A"~),
-  ~mbtype-chinese-serif-font~ (default ~寒蝉锦书宋Text~ Regular,
-  ~寒蝉锦书宋~ Bold, upright ~ChillKai~ emphasis with ~LXGW WenKai GB~
-  and ~LXGW WenKai~ fallbacks), ~mbtype-chinese-serif-fallbacks~ (default
-  ~'("LXGW Neo ZhiSong" "LXGW WenKai GB" "LXGW WenKai")~),
-  ~mbtype-japanese-serif-font~ (default ~寒蝉锦书明朝JP~ Regular/Bold,
-  upright ~YuKyokasho Yoko~ Medium/Bold emphasis with ~Fusion Kai J~
-  fallback), ~mbtype-japanese-serif-fallbacks~ (default
-  ~'("GenYoMin2 JP" "Fusion Kai J")~), ~mbtype-korean-serif-font~
-  (default ~KoPubBatang~ Medium/Bold, upright ~조선궁서체~ emphasis),
-  and ~mbtype-korean-serif-fallbacks~ (default ~'("MaruBuri")~).
-- Caps: ~mbtype-caps-font~ (default ~Triplicate A Code Caps~, upright),
-  ~mbtype-chinese-caps-font~ (default upright ~寒蝉锦书宋Text~ Regular
-  and ~寒蝉锦书宋~ Bold), ~mbtype-chinese-caps-fallbacks~ (default
-  ~'("LXGW Neo ZhiSong")~), ~mbtype-japanese-caps-font~ (default
-  upright ~寒蝉锦书明朝JP~ Regular/Bold),
-  ~mbtype-japanese-caps-fallbacks~ (default ~'("GenYoMin2 JP")~),
-  ~mbtype-korean-caps-font~ (default upright ~KoPubBatang~
-  Medium/Bold), and ~mbtype-korean-caps-fallbacks~ (default
-  ~'("MaruBuri")~).
-- Symbols, Emoji, and overrides: ~mbtype-symbols-font~,
-  ~mbtype-symbols-fallbacks~, ~mbtype-emoji-font~,
-  ~mbtype-emoji-fallbacks~, and ~mbtype-character-overrides~ (all
-  default ~nil~).  ~mbtype-character-overrides~ maps each character,
-  ~(FROM . TO)~ range, or script symbol to a font spec or ordered list
-  of specs applied after category CJK, Symbols, and Emoji mappings.
-- ~mbtype-han-font-priority~ (default ~'(chinese japanese korean)~):
-  ordered list of distinct symbols from ~chinese~, ~japanese~, and
-  ~korean~ controlling shared ~han~ and East Asian punctuation.
-  Setting it to ~nil~ leaves shared ranges to Emacs's native font
-  selection while keeping ~kana~, ~hangul~, and ~bopomofo~ on their
+Font options accept ~nil~ (disable), a font family string, or a plist
+with keys ~:family~, ~:weight~, ~:slant~, ~:width~, ~:foundry~,
+~:scale~, ~:fallbacks~, and optional per-style overrides ~:regular~,
+~:bold~, ~:italic~, and ~:bold-italic~.  Setting a language's primary
+option to ~nil~ also disables its fallback list for that category.
+
+- Monospace ::
+  - ~mbtype-monospace-font~ :: Default ~"Triplicate A Code"~.  Applies
+    only ~:family~ on ~default~ and ~fixed-pitch~ to preserve baseline
+    weight, slant, and width; category and baseline emphasis faces
+    apply all specified attributes.
+  - ~mbtype-chinese-monospace-font~ :: Default ~寒蝉锦书宋Text~
+    Regular, ~寒蝉锦书宋~ Bold, and upright ~LXGW WenKai Mono GB~
+    Regular/Medium emphasis (with ~LXGW WenKai Mono~ fallbacks).
+  - ~mbtype-chinese-monospace-fallbacks~ :: Default
+    ~'("LXGW Neo ZhiSong" "LXGW WenKai Mono GB" "LXGW WenKai Mono")~.
+  - ~mbtype-japanese-monospace-font~ :: Default ~寒蝉锦书明朝JP~
+    Regular/Bold and upright ~Klee~ Medium/SemiBold emphasis (with
+    ~Fusion Kai J~ fallback).
+  - ~mbtype-japanese-monospace-fallbacks~ :: Default
+    ~'("GenYoMin2 JP" "Fusion Kai J")~.
+  - ~mbtype-korean-monospace-font~ :: Default ~KoPubBatang~ Medium/Bold
+    and upright ~LXGW WenKai Mono KR~ Regular/Medium emphasis.
+  - ~mbtype-korean-monospace-fallbacks~ :: Default
+    ~'("MaruBuri" "LXGW WenKai Mono KR")~.
+- Sans ::
+  - ~mbtype-sans-font~ :: Default ~Concourse 4~ (~semi-bold~ for bold).
+  - ~mbtype-chinese-sans-font~ :: Default ~LXGW 975 Hei SC~
+    Regular/Bold and upright ~ChillRoundF~ Regular/Bold emphasis.
+  - ~mbtype-chinese-sans-fallbacks~ :: Default
+    ~'("LXGW Neo XiHei Screen")~.
+  - ~mbtype-japanese-sans-font~ :: Default ~GenKiGothic2 JP~
+    Regular/Bold and upright ~GenSenRounded2 JP~ Regular/Bold emphasis.
+  - ~mbtype-japanese-sans-fallbacks~ :: Default ~'("GenYoGothic2 JP")~.
+  - ~mbtype-korean-sans-font~ :: Default ~KoPubDotum~ Medium/Bold and
+    upright ~조선굴림체~ emphasis.
+  - ~mbtype-korean-sans-fallbacks~ :: Default ~'("NanumSquare Neo")~.
+- Serif ::
+  - ~mbtype-serif-font~ :: Default ~"Equity A"~.
+  - ~mbtype-chinese-serif-font~ :: Default ~寒蝉锦书宋Text~ Regular,
+    ~寒蝉锦书宋~ Bold, and upright ~ChillKai~ emphasis (with
+    ~LXGW WenKai GB~ and ~LXGW WenKai~ fallbacks).
+  - ~mbtype-chinese-serif-fallbacks~ :: Default
+    ~'("LXGW Neo ZhiSong" "LXGW WenKai GB" "LXGW WenKai")~.
+  - ~mbtype-japanese-serif-font~ :: Default ~寒蝉锦书明朝JP~
+    Regular/Bold and upright ~YuKyokasho Yoko~ Medium/Bold emphasis
+    (with ~Fusion Kai J~ fallback).
+  - ~mbtype-japanese-serif-fallbacks~ :: Default
+    ~'("GenYoMin2 JP" "Fusion Kai J")~.
+  - ~mbtype-korean-serif-font~ :: Default ~KoPubBatang~ Medium/Bold and
+    upright ~조선궁서체~ emphasis.
+  - ~mbtype-korean-serif-fallbacks~ :: Default ~'("MaruBuri")~.
+- Caps ::
+  - ~mbtype-caps-font~ :: Default upright ~Triplicate A Code Caps~.
+  - ~mbtype-chinese-caps-font~ :: Default upright ~寒蝉锦书宋Text~
+    Regular and ~寒蝉锦书宋~ Bold.
+  - ~mbtype-chinese-caps-fallbacks~ :: Default ~'("LXGW Neo ZhiSong")~.
+  - ~mbtype-japanese-caps-font~ :: Default upright ~寒蝉锦书明朝JP~
+    Regular/Bold.
+  - ~mbtype-japanese-caps-fallbacks~ :: Default ~'("GenYoMin2 JP")~.
+  - ~mbtype-korean-caps-font~ :: Default upright ~KoPubBatang~
+    Medium/Bold.
+  - ~mbtype-korean-caps-fallbacks~ :: Default ~'("MaruBuri")~.
+- Symbols, Emoji, and overrides ::
+  - ~mbtype-symbols-font~, ~mbtype-symbols-fallbacks~ :: Symbol font
+    and fallbacks (default ~nil~).
+  - ~mbtype-emoji-font~, ~mbtype-emoji-fallbacks~ :: Emoji font and
+    fallbacks (default ~nil~).
+  - ~mbtype-character-overrides~ :: Default ~nil~.  Maps a character,
+    ~(FROM . TO)~ range, or script symbol to a font spec (or ordered
+    list of specs) applied after category CJK, Symbols, and Emoji
+    mappings.
+- ~mbtype-han-font-priority~ :: Default ~'(chinese japanese korean)~.
+  Distinct order of ~chinese~, ~japanese~, and ~korean~ for shared
+  ~han~ and East Asian punctuation.  Set to ~nil~ to let Emacs pick
+  shared ranges while keeping ~kana~, ~hangul~, and ~bopomofo~ on their
   configured fonts.
-- ~mbtype-ui-face-alist~: alist mapping native UI and heading face
-  symbols to categories (~monospace~, ~sans~, ~serif~, or ~caps~), or
-  ~nil~ to leave UI faces unchanged.  Defaults map ~variable-pitch~ to
-  ~serif~; ~header-line~, ~tab-line~, and ~tab-bar~ to ~monospace~;
-  ~mode-line~, ~mode-line-active~, ~mode-line-inactive~,
-  ~mode-line-buffer-id~, ~mode-line-emphasis~, ~minibuffer-prompt~, and
+
+*** UI, prose, Org, and scope
+
+- ~mbtype-ui-face-alist~ :: Maps native UI and heading faces to
+  categories (~monospace~, ~sans~, ~serif~, or ~caps~), or ~nil~ to
+  leave them unchanged.  Defaults map ~variable-pitch~ to ~serif~;
+  ~header-line~, ~tab-line~, and ~tab-bar~ to ~monospace~; ~mode-line~,
+  ~mode-line-active~, ~mode-line-inactive~, ~mode-line-buffer-id~,
+  ~mode-line-emphasis~, ~minibuffer-prompt~, and
   ~completions-group-title~ to ~caps~; and built-in heading faces
   (~outline-1~--~outline-8~, ~info-title-1~--~info-title-4~,
   ~info-menu-header~, ~shr-h1~--~shr-h6~, ~shortdoc-heading~,
   ~custom-group-tag~, ~custom-group-tag-1~) to ~sans~.
-- ~mbtype-prose-height~ (default ~nil~): optional positive relative
+- ~mbtype-prose-height~ :: Default ~nil~.  Optional positive relative
   height factor (such as ~1.1~) for ~mbtype-prose-mode~ buffers; inline
   ~fixed-pitch~ scales with it.
-- ~mbtype-org-prose~ (in ~mbtype-org~, default ~t~): non-nil means
-  ~mbtype-org-mode~ delegates body prose remapping to
-  ~mbtype-prose-mode~ without duplicating an already active prose mode.
-- ~mbtype-org-face-alist~ (in ~mbtype-org~): alist mapping built-in Org
-  faces to categories (~sans~ for ~org-document-title~ and
+- ~mbtype-org-prose~ (in ~mbtype-org~) :: Default ~t~.  When non-nil,
+  ~mbtype-org-mode~ delegates body prose to ~mbtype-prose-mode~ without
+  duplicating an already active prose mode.
+- ~mbtype-org-face-alist~ (in ~mbtype-org~) :: Maps built-in Org faces
+  to categories (~sans~ for ~org-document-title~ and
   ~org-level-1~--~org-level-8~; ~serif~ for ~org-quote~, ~org-verse~,
   and ~org-document-info~; ~caps~ for ~org-tag~, ~org-todo~,
   ~org-done~, and ~org-priority~; ~monospace~ for code, blocks, tables,
-  and structure syntax), or ~nil~ to skip Org face remappings.
-- ~mbtype-after-refresh-hook~ (default ~nil~): hook run after
-  ~mbtype-refresh~ and theme rebasing so optional extensions such as
-  ~mbtype-org~ can synchronize buffer-local remappings.
-- Adapter face options: ~mbtype-vertico-face-alist~ (default
-  ~'((vertico-group-title . caps))~), ~mbtype-transient-face-alist~
-  (default ~'((transient-heading . sans))~), and
-  ~mbtype-org-modern-face-alist~ (tags/tasks to ~caps~, dates/times,
-  progress bars, and block names to ~monospace~).
-- ~mbtype-frame-predicate~ (default ~#'identity~): predicate accepting
-  a graphical frame to manage.
+  and structure syntax), or ~nil~ to skip Org remappings.
+- ~mbtype-vertico-face-alist~ (in ~mbtype-vertico~) :: Default
+  ~'((vertico-group-title . caps))~.
+- ~mbtype-transient-face-alist~ (in ~mbtype-transient~) :: Default
+  ~'((transient-heading . sans))~.
+- ~mbtype-org-modern-face-alist~ (in ~mbtype-org-modern~) :: Default
+  maps tags and tasks to ~caps~, and dates/times, progress bars, and
+  block names to ~monospace~.
+- ~mbtype-after-refresh-hook~ :: Default ~nil~.  Hook run after
+  ~mbtype-refresh~ and theme rebasing so extensions such as
+  ~mbtype-org~ can synchronize buffer-local state.
+- ~mbtype-frame-predicate~ :: Default ~#'identity~.  Predicate deciding
+  which graphical frames MBType manages.
 
 ** License
 
