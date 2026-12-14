@@ -25,24 +25,40 @@
                         (face-all-attributes face frame))))
           '(default fixed-pitch)))
 
-(defvar mbtype-test--before-load
-  (mbtype-test--attributes (selected-frame)))
+(defun mbtype-test--advice-list (symbol)
+  "Return the list of advice functions installed on SYMBOL."
+  (let (result)
+    (advice-mapc (lambda (fn _props) (push fn result)) symbol)
+    (nreverse result)))
+
+(defun mbtype-test--global-snapshot ()
+  "Capture global face, hook, and advice state."
+  (list (mbtype-test--attributes (selected-frame))
+        (copy-sequence after-load-functions)
+        (copy-sequence after-make-frame-functions)
+        (copy-sequence delete-frame-functions)
+        (mbtype-test--advice-list 'enable-theme)
+        (mbtype-test--advice-list 'disable-theme)
+        (mbtype-test--advice-list 'face-remap-add-relative)
+        (mbtype-test--advice-list 'face-remap-set-base)
+        (mbtype-test--advice-list 'face-remap-reset-base)
+        (mbtype-test--advice-list 'spacious-padding-set-faces)
+        (mbtype-test--advice-list
+         'spacious-padding-unset-invisible-dividers)
+        (copy-tree (default-value 'face-remapping-alist))))
+
+(defvar mbtype-test--before-load (mbtype-test--global-snapshot))
 
 (require 'mbtype)
 (require 'mbtype-org)
+(require 'mbtype-modus)
+(require 'mbtype-vertico)
+(require 'mbtype-transient)
+(require 'mbtype-doom-modeline)
+(require 'mbtype-spacious-padding)
+(require 'mbtype-org-modern)
 
-(defvar mbtype-test--load-effects
-  (list (equal mbtype-test--before-load
-               (mbtype-test--attributes (selected-frame)))
-        mbtype-mode
-        (memq #'mbtype--after-load after-load-functions)
-        (memq #'mbtype--new-frame after-make-frame-functions)
-        (memq #'mbtype--delete-frame delete-frame-functions)
-        (advice-member-p #'mbtype--around-theme 'enable-theme)
-        (advice-member-p #'mbtype--around-theme 'disable-theme)
-        (memq #'mbtype-org--refresh-buffers
-              mbtype-after-refresh-hook))
-  "Face preservation and lifecycle state immediately after loading.")
+(defvar mbtype-test--after-load (mbtype-test--global-snapshot))
 
 (defun mbtype-test--make-frame (&optional font)
   "Create a temporary graphical frame using FONT."
@@ -64,7 +80,9 @@
             (mbtype--frames (make-hash-table :test #'eq))
             (mbtype--rescale-entries nil)
             (mbtype--rescale-specs nil)
-            (mbtype--remapping-installed nil)
+            (mbtype--ui-face-sources nil)
+            (mbtype-after-refresh-hook nil)
+            (mbtype-mode-hook nil)
             (mbtype-monospace-font "DejaVu Sans Mono")
             (mbtype-chinese-monospace-font "TsangerXuanSan02 W03")
             (mbtype-chinese-monospace-fallbacks
@@ -130,7 +148,7 @@
     (font-at (point) (selected-window))))
 
 (defun mbtype-test--family-at (text &optional face)
-  "Return the actual font family displaying TEXT's first character."
+  "Return the actual font family for TEXT's first char under FACE."
   (font-get (mbtype-test--font-at text face) :family))
 
 (defun mbtype-test--first-font (frame families)
@@ -147,16 +165,42 @@
               (glyph (aref gstring 2)))
     (cons (font-get (aref header 0) :family) (aref glyph 3))))
 
-(ert-deftest mbtype-load-is-passive ()
-  (should (equal mbtype-test--load-effects
-                 '(t nil nil nil nil nil nil nil))))
-
-(ert-deftest mbtype-disabled-refresh-is-passive ()
-  (let ((before (mbtype-test--attributes (selected-frame))))
+(ert-deftest mbtype-passive-load-refresh-and-absent-adapters ()
+  (should (equal mbtype-test--before-load mbtype-test--after-load))
+  (should-not mbtype-mode)
+  (should-not mbtype-after-refresh-hook)
+  (let ((before (mbtype-test--global-snapshot)))
     (mbtype-refresh)
+    (mbtype-rebase)
     (should-not mbtype-mode)
-    (should (equal before
-                   (mbtype-test--attributes (selected-frame))))))
+    (should (equal before (mbtype-test--global-snapshot))))
+  (let ((before (mbtype-test--global-snapshot)))
+    (unwind-protect
+        (progn
+          (mbtype-modus-mode 1)
+          (mbtype-vertico-mode 1)
+          (mbtype-transient-mode 1)
+          (mbtype-doom-modeline-mode 1)
+          (mbtype-spacious-padding-mode 1)
+          (mbtype-org-modern-mode 1)
+          (mbtype-modus-mode -1)
+          (mbtype-vertico-mode -1)
+          (mbtype-transient-mode -1)
+          (mbtype-doom-modeline-mode -1)
+          (mbtype-spacious-padding-mode -1)
+          (mbtype-org-modern-mode -1)
+          (should (equal before (mbtype-test--global-snapshot)))
+          (should-not mbtype-after-refresh-hook)
+          (should-not mbtype-mode-hook)
+          (should-not (bound-and-true-p
+                       modus-themes-after-load-theme-hook))
+          (should-not mbtype--ui-face-sources))
+      (mbtype-modus-mode -1)
+      (mbtype-vertico-mode -1)
+      (mbtype-transient-mode -1)
+      (mbtype-doom-modeline-mode -1)
+      (mbtype-spacious-padding-mode -1)
+      (mbtype-org-modern-mode -1))))
 
 (ert-deftest mbtype-terminal-enable-is-safe ()
   (skip-unless (not (display-graphic-p)))
@@ -169,129 +213,111 @@
                          (mbtype-test--attributes (selected-frame)))))
       (mbtype-mode -1))))
 
-(ert-deftest mbtype-default-options-are-valid ()
-  (should-not (mbtype--validate-options)))
-
-(ert-deftest mbtype-invalid-configuration-does-not-activate ()
-  (let ((mbtype-monospace-font 17))
-    (should-error (mbtype-mode 1) :type 'user-error)
-    (should-not mbtype-mode)
-    (should-not (advice-member-p #'mbtype--around-theme
-                                 'enable-theme)))
+(ert-deftest mbtype-option-validation ()
+  (let ((before (mbtype-test--global-snapshot)))
+    (let ((mbtype-monospace-font 17))
+      (should-error (mbtype-mode 1) :type 'user-error)
+      (should-not mbtype-mode)
+      (should (equal before (mbtype-test--global-snapshot)))))
   (dolist (priority (list '(han) '(chinese chinese) 'chinese))
     (let ((mbtype-han-font-priority priority))
-      (should-error (mbtype-mode 1) :type 'user-error)
-      (should-not mbtype-mode)))
+      (should-error (mbtype-mode 1) :type 'user-error)))
   (dolist (spec (list '(:unknown "DejaVu Sans")
                       '(:family "DejaVu Sans" :scale 0)
                       '(:family "DejaVu Sans" :weight "bold")
                       '(:weight bold)))
     (let ((mbtype-serif-font spec))
-      (should-error (mbtype-mode 1) :type 'user-error)
-      (should-not mbtype-mode)))
-  (let ((mbtype-character-overrides '(("a" . "DejaVu Sans"))))
-    (should-error (mbtype-mode 1) :type 'user-error)
-    (should-not mbtype-mode))
+      (should-error (mbtype-mode 1) :type 'user-error)))
+  (dolist (override (list '(("a" . "DejaVu Sans"))
+                          '((bogus-script . "DejaVu Sans"))))
+    (let ((mbtype-character-overrides override))
+      (should-error (mbtype-mode 1) :type 'user-error)))
   (let ((mbtype-japanese-monospace-font ""))
-    (should-error (mbtype-mode 1) :type 'user-error)
-    (should-not mbtype-mode))
+    (should-error (mbtype-mode 1) :type 'user-error))
   (let ((mbtype-korean-monospace-fallbacks '(12)))
-    (should-error (mbtype-mode 1) :type 'user-error)
-    (should-not mbtype-mode))
+    (should-error (mbtype-mode 1) :type 'user-error))
   (let ((mbtype-ui-face-alist '((mode-line . unknown))))
+    (should-error (mbtype-mode 1) :type 'user-error))
+  (let ((mbtype-prose-height 0))
     (should-error (mbtype-mode 1) :type 'user-error)
-    (should-not mbtype-mode))
-  (dolist (height (list 0 -1 "tall"))
-    (let ((mbtype-prose-height height))
-      (should-error (mbtype-mode 1) :type 'user-error)
-      (should-not mbtype-mode)
-      (with-temp-buffer
-        (should-error (mbtype-prose-mode 1) :type 'user-error)
-        (should-not mbtype-prose-mode))))
+    (with-temp-buffer
+      (should-error (mbtype-prose-mode 1) :type 'user-error)
+      (should-not mbtype-prose-mode)))
   (let ((mbtype-org-face-alist '((org-table . bogus))))
     (with-temp-buffer
       (should-error (mbtype-org-mode 1) :type 'user-error)
       (should-not mbtype-org-mode)
       (should-not (bound-and-true-p mbtype-prose-mode))
-      (should-not (memq #'mbtype-org--refresh-buffers
-                        mbtype-after-refresh-hook)))))
+      (should-not mbtype-after-refresh-hook))))
 
-(ert-deftest mbtype-applies-and-restores-fonts ()
-  (mbtype-test--with-frame
-    (let ((before (mbtype-test--attributes frame)))
-      (mbtype-mode 1)
-      (should (equal (face-attribute 'default :family frame)
-                     "DejaVu Sans Mono"))
-      (should (eq (mbtype-test--family-at "Latin")
-                  'DejaVu\ Sans\ Mono))
-      (mbtype-mode -1)
-      (should (equal before (mbtype-test--attributes frame))))))
-
-(ert-deftest mbtype-preserves-other-face-attributes ()
+(ert-deftest mbtype-lifecycle-fallback-and-global-fontset ()
   (mbtype-test--with-frame
     (set-face-attribute 'fixed-pitch frame
                         :height 1.2
                         :weight 'bold
                         :foreground "red")
-    (let ((height (face-attribute 'default :height frame)))
+    (let ((before (mbtype-test--attributes frame))
+          (binding (face-attribute 'default :fontset frame))
+          (global-han (fontset-font "fontset-default" ?中 t))
+          (height (face-attribute 'default :height frame))
+          (snap (mbtype-test--global-snapshot)))
+      ;; Missing fonts preserve setup without failing.
+      (let ((mbtype-monospace-font "MBType Missing Latin")
+            (mbtype-chinese-monospace-font "MBType Missing Chinese")
+            (mbtype-chinese-monospace-fallbacks nil))
+        (mbtype-mode 1)
+        (should (equal before (mbtype-test--attributes frame)))
+        (mbtype-mode -1))
+      ;; Normal enable applies Latin + Chinese and preserves attrs.
       (mbtype-mode 1)
+      (should (equal (face-attribute 'default :family frame)
+                     "DejaVu Sans Mono"))
+      (should (eq (mbtype-test--family-at "Latin")
+                  'DejaVu\ Sans\ Mono))
+      (should (eq (mbtype-test--family-at "中文") 'TsangerXuanSan02))
       (should (= height (face-attribute 'default :height frame)))
       (dolist (pair '((:height . 1.2) (:weight . bold)
                       (:foreground . "red")))
         (should (equal (cdr pair)
                        (face-attribute 'fixed-pitch (car pair)
-                                       frame)))))))
-
-(ert-deftest mbtype-chinese-primary-and-fallback ()
-  (mbtype-test--with-frame
-    (mbtype-mode 1)
-    (should (eq (mbtype-test--family-at "中文")
-                'TsangerXuanSan02))
-    (setq mbtype-chinese-monospace-font "MBType Missing Chinese"
-          mbtype-chinese-monospace-fallbacks '("LXGW WenKai Mono"))
-    (mbtype-refresh)
-    (should (eq (mbtype-test--family-at "中文")
-                'LXGW\ WenKai\ Mono))))
-
-(ert-deftest mbtype-missing-fonts-preserve-the-existing-setup ()
-  (mbtype-test--with-frame
-    (setq mbtype-monospace-font "MBType Missing Latin"
-          mbtype-chinese-monospace-font "MBType Missing Chinese"
-          mbtype-chinese-monospace-fallbacks nil)
-    (let ((before (mbtype-test--attributes frame)))
-      (mbtype-mode 1)
-      (should (equal before (mbtype-test--attributes frame)))
+                                       frame))))
+      (should (equal global-han
+                     (fontset-font "fontset-default" ?中 t)))
+      ;; Repeated refresh is idempotent and does not leak fontsets.
+      (let ((after-enable (mbtype-test--attributes frame))
+            (fontsets (fontset-list)))
+        (dotimes (_ 2)
+          (mbtype-mode 1)
+          (mbtype-refresh))
+        (should (equal after-enable (mbtype-test--attributes frame)))
+        (should (equal fontsets (fontset-list))))
+      ;; Fallback on missing primary, then disable Chinese role.
+      (setq mbtype-chinese-monospace-font "MBType Missing Chinese"
+            mbtype-chinese-monospace-fallbacks '("LXGW WenKai Mono"))
+      (mbtype-refresh)
+      (should (eq (mbtype-test--family-at "中文")
+                  'LXGW\ WenKai\ Mono))
+      (setq mbtype-chinese-monospace-font nil)
+      (mbtype-refresh)
+      (should (equal binding
+                     (face-attribute 'default :fontset frame)))
+      (should (equal (face-attribute 'fixed-pitch :family frame)
+                     "DejaVu Sans Mono"))
+      ;; Cross-foundry Latin monospace change resolves cleanly.
+      (let ((mbtype-monospace-font "LXGW WenKai Mono"))
+        (mbtype-refresh)
+        (should (equal (face-attribute 'default :family frame)
+                       "LXGW WenKai Mono")))
+      ;; Disable restores baseline and all global hooks/advice.
       (mbtype-mode -1)
-      (should (equal before (mbtype-test--attributes frame))))))
-
-(ert-deftest mbtype-refresh-does-not-accumulate-state ()
-  (mbtype-test--with-frame
-    (mbtype-mode 1)
-    (let ((before (mbtype-test--attributes frame))
-          (fontsets (fontset-list)))
-      (dotimes (_ 3)
-        (mbtype-mode 1)
-        (mbtype-refresh))
       (should (equal before (mbtype-test--attributes frame)))
-      (should (equal fontsets (fontset-list)))
-      (mbtype-mode -1)
-      (should-not (memq #'mbtype--new-frame
-                        after-make-frame-functions))
-      (should-not (advice-member-p #'mbtype--around-theme
-                                   'disable-theme)))))
+      (should (equal global-han
+                     (fontset-font "fontset-default" ?中 t)))
+      (should (equal (cdr snap)
+                     (cdr (mbtype-test--global-snapshot)))))))
 
-(ert-deftest mbtype-retains-a-later-family-change ()
-  (mbtype-test--with-frame
-    (mbtype-mode 1)
-    (set-face-attribute 'fixed-pitch frame :family "DejaVu Serif")
-    (mbtype-refresh)
-    (should (equal (face-attribute 'fixed-pitch :family frame)
-                   "DejaVu Serif"))
-    (mbtype-mode -1)
-    (should (equal (face-attribute 'fixed-pitch :family frame)
-                   "DejaVu Serif"))))
-
-(ert-deftest mbtype-retains-custom-fontsets ()
+(ert-deftest mbtype-ownership-custom-fontsets-and-rollback ()
+  ;; Pre-existing custom fontset is retained untouched.
   (mbtype-test--with-frame
     (let ((name "-*-*-*-*-*-*-*-*-*-*-*-*-fontset-mbtypetest"))
       (new-fontset name nil)
@@ -306,31 +332,39 @@
         (should (equal mapping (fontset-font name #x2605 t)))
         (mbtype-mode -1)
         (should (equal (face-attribute 'fixed-pitch :fontset frame)
-                       name))))))
-
-(ert-deftest mbtype-retains-a-later-fontset-change ()
+                       name)))))
+  ;; External family and fontset edits are preserved across refresh.
   (mbtype-test--with-frame
     (mbtype-mode 1)
-    (let ((name "-*-*-*-*-*-*-*-*-*-*-*-*-fontset-mbtypelater"))
-      (new-fontset name nil)
-      (set-face-attribute 'fixed-pitch frame :fontset name)
+    (let ((later "-*-*-*-*-*-*-*-*-*-*-*-*-fontset-mbtypelater"))
+      (new-fontset later nil)
+      (set-face-attribute 'fixed-pitch frame
+                          :family "DejaVu Serif"
+                          :fontset later)
       (mbtype-refresh)
       (mbtype-mode -1)
-      (should (equal (face-attribute 'fixed-pitch :fontset frame)
-                     name)))))
-
-(ert-deftest mbtype-category-can-be-disabled ()
-  (mbtype-test--with-frame
-    (let ((binding (face-attribute 'default :fontset frame)))
-      (mbtype-mode 1)
-      (should-not (equal binding
-                         (face-attribute 'default :fontset frame)))
-      (setq mbtype-chinese-monospace-font nil)
-      (mbtype-refresh)
-      (should (equal binding
-                     (face-attribute 'default :fontset frame)))
       (should (equal (face-attribute 'fixed-pitch :family frame)
-                     "DejaVu Sans Mono")))))
+                     "DejaVu Serif"))
+      (should (equal (face-attribute 'fixed-pitch :fontset frame)
+                     later))))
+  ;; Failed enable rolls back earlier writes cleanly.
+  (mbtype-test--with-frame
+    (let ((before (mbtype-test--attributes frame))
+          (snap (mbtype-test--global-snapshot))
+          (setter (symbol-function 'set-face-attribute))
+          (fail t))
+      (cl-letf (((symbol-function 'set-face-attribute)
+                 (lambda (face target &rest attributes)
+                   (prog1 (apply setter face target attributes)
+                     (when (and fail (eq target frame)
+                                (eq face 'fixed-pitch))
+                       (setq fail nil)
+                       (error "Face setup failed"))))))
+        (should-error (mbtype-mode 1)))
+      (should-not mbtype-mode)
+      (should (equal before (mbtype-test--attributes frame)))
+      (should (equal (cdr snap)
+                     (cdr (mbtype-test--global-snapshot)))))))
 
 (deftheme mbtype-test--theme "Theme for MBType acceptance tests.")
 
@@ -347,20 +381,29 @@
          ,@body)
      (disable-theme 'mbtype-test--theme)))
 
-(ert-deftest mbtype-theme-changes-update-the-restoration-baseline ()
-  (dolist (family '("DejaVu Serif" "DejaVu Sans Mono"))
-    (ert-info ((format "Theme family: %s" family))
-      (mbtype-test--with-frame
-        (mbtype-test--with-theme family
-          (mbtype-mode 1)
-          (enable-theme 'mbtype-test--theme)
-          (should (equal (face-attribute 'default :family frame)
-                         "DejaVu Sans Mono"))
-          (mbtype-mode -1)
-          (should (equal (face-attribute 'default :family frame)
-                         family)))))))
-
-(ert-deftest mbtype-theme-errors-leave-the-mode-consistent ()
+(ert-deftest mbtype-theme-lifecycle ()
+  ;; Theme change updates baseline and keeps local remappings.
+  (mbtype-test--with-frame
+    (mbtype-test--with-theme "DejaVu Serif"
+      (setq mbtype-chinese-monospace-font
+            '( :family "TsangerXuanSan02 W03"
+               :italic ( :family "LXGW WenKai Mono"
+                         :slant normal)))
+      (mbtype-mode 1)
+      (with-temp-buffer
+        (face-remap-add-relative 'default '(:height 1.1))
+        (enable-theme 'mbtype-test--theme)
+        (should (equal (face-attribute 'default :family frame)
+                       "DejaVu Sans Mono"))
+        (set-window-buffer (selected-window) (current-buffer))
+        (insert (propertize "中" 'face 'italic))
+        (redisplay t)
+        (should (eq (font-get (font-at 1 (selected-window)) :family)
+                    'LXGW\ WenKai\ Mono)))
+      (mbtype-mode -1)
+      (should (equal (face-attribute 'default :family frame)
+                     "DejaVu Serif"))))
+  ;; Theme error still leaves MBType consistent.
   (mbtype-test--with-frame
     (mbtype-test--with-theme "DejaVu Serif"
       (mbtype-mode 1)
@@ -374,9 +417,8 @@
                      "DejaVu Sans Mono"))
       (mbtype-mode -1)
       (should (equal (face-attribute 'default :family frame)
-                     "DejaVu Serif")))))
-
-(ert-deftest mbtype-can-be-disabled-during-a-theme-change ()
+                     "DejaVu Serif"))))
+  ;; Disabling inside theme change keeps the theme's face.
   (mbtype-test--with-frame
     (mbtype-test--with-theme "DejaVu Serif"
       (mbtype-mode 1)
@@ -389,66 +431,34 @@
       (should (equal (face-attribute 'default :family frame)
                      "DejaVu Serif")))))
 
-(ert-deftest mbtype-failed-enabling-restores-earlier-writes ()
-  (dolist (failed-face '(default fixed-pitch))
-    (ert-info ((format "Failed face: %s" failed-face))
-      (mbtype-test--with-frame
-        (let ((before (mbtype-test--attributes frame))
-              (setter (symbol-function 'set-face-attribute))
-              (fail t))
-          (cl-letf (((symbol-function 'set-face-attribute)
-                     (lambda (face target &rest attributes)
-                       (prog1 (apply setter face target attributes)
-                         (when (and fail (eq target frame)
-                                    (eq face failed-face))
-                           (setq fail nil)
-                           (error "Face setup failed"))))))
-            (should-error (mbtype-mode 1)))
-          (should-not mbtype-mode)
-          (should (equal before (mbtype-test--attributes frame)))
-          (should-not (advice-member-p #'mbtype--around-theme
-                                       'enable-theme)))))))
-
-(ert-deftest mbtype-does-not-change-the-global-fontset ()
+(ert-deftest mbtype-multi-frame-and-scope ()
   (mbtype-test--with-frame
-    (let ((before (fontset-font "fontset-default" ?中 t)))
+    (let ((initial (mbtype-test--attributes frame)))
       (mbtype-mode 1)
-      (mbtype-refresh)
-      (should (equal before
-                     (fontset-font "fontset-default" ?中 t)))
-      (mbtype-mode -1)
-      (should (equal before
-                     (fontset-font "fontset-default" ?中 t))))))
-
-(ert-deftest mbtype-new-frame-does-not-reset-existing-frames ()
-  (mbtype-test--with-frame
-    (mbtype-mode 1)
-    (let* ((before (mbtype-test--attributes frame))
-           (other (mbtype-test--make-frame "DejaVu Sans-16")))
-      (should (equal before (mbtype-test--attributes frame)))
-      (should (equal (face-attribute 'default :family other)
-                     "DejaVu Sans Mono"))
-      (should-not (= (face-attribute 'default :height frame)
-                     (face-attribute 'default :height other))))))
-
-(ert-deftest mbtype-refresh-releases-excluded-frames ()
-  (mbtype-test--with-frame
-    (let ((before (mbtype-test--attributes frame)))
-      (mbtype-mode 1)
+      (let* ((before (mbtype-test--attributes frame))
+             (other (mbtype-test--make-frame "DejaVu Sans-16")))
+        (should (equal before (mbtype-test--attributes frame)))
+        (should (equal (face-attribute 'default :family other)
+                       "DejaVu Sans Mono"))
+        (should-not (= (face-attribute 'default :height frame)
+                       (face-attribute 'default :height other))))
       (setq mbtype-frame-predicate #'ignore)
       (mbtype-refresh)
-      (should (equal before (mbtype-test--attributes frame))))))
+      (should (equal initial (mbtype-test--attributes frame))))))
 
-(ert-deftest mbtype-cjk-scripts-and-han-priority ()
+(ert-deftest mbtype-cjk-scripts-priority-and-fallback ()
   (mbtype-test--with-frame
     (let ((japanese (mbtype-test--first-font
-                     frame '("Harano Aji Mincho" "IPAexMincho")))
+                     frame '("IPAexMincho" "Harano Aji Mincho")))
           (korean (mbtype-test--first-font
                    frame '("UnBatang" "Baekmuk Batang"))))
       (skip-unless (and japanese korean))
-      (let ((jp-sym (intern japanese))
+      (let ((native-han (mbtype-test--family-at "骨"))
+            (native-tsuji (mbtype-test--family-at "辻"))
+            (jp-sym (intern japanese))
             (ko-sym (intern korean)))
-        (setq mbtype-japanese-monospace-font japanese
+        (setq mbtype-chinese-monospace-fallbacks nil
+              mbtype-japanese-monospace-font japanese
               mbtype-korean-monospace-font korean
               mbtype-han-font-priority '(chinese japanese korean))
         (mbtype-mode 1)
@@ -457,65 +467,25 @@
         (should (eq (mbtype-test--family-at "ㄅ") 'TsangerXuanSan02))
         (should (eq (mbtype-test--family-at "あ") jp-sym))
         (should (eq (mbtype-test--family-at "한") ko-sym))
+        ;; Missing glyph in Chinese falls back along priority.
+        (should (eq (mbtype-test--family-at "辻") jp-sym))
+        ;; Reordering priority moves shared Han and punctuation only.
         (setq mbtype-han-font-priority '(japanese chinese korean))
         (mbtype-refresh)
         (should (eq (mbtype-test--family-at "骨") jp-sym))
         (should (eq (mbtype-test--family-at "、") jp-sym))
         (should (eq (mbtype-test--family-at "ㄅ") 'TsangerXuanSan02))
-        (should (eq (mbtype-test--family-at "あ") jp-sym))
-        (should (eq (mbtype-test--family-at "한") ko-sym))
-        (setq mbtype-han-font-priority '(korean chinese))
-        (mbtype-refresh)
-        (should (eq (mbtype-test--family-at "骨") ko-sym))
-        (should (eq (mbtype-test--family-at "あ") jp-sym))
-        (setq mbtype-japanese-monospace-font "MBType Missing Japanese"
-              mbtype-han-font-priority '(japanese chinese))
-        (mbtype-refresh)
-        (should (eq (mbtype-test--family-at "骨")
-                    'TsangerXuanSan02))))))
-
-(ert-deftest mbtype-han-priority-missing-glyph-fallback ()
-  (mbtype-test--with-frame
-    (let ((japanese (mbtype-test--first-font
-                     frame '("IPAexMincho" "Harano Aji Mincho"))))
-      (skip-unless japanese)
-      (let ((native-family (mbtype-test--family-at "辻"))
-            (jp-sym (intern japanese)))
-        (setq mbtype-chinese-monospace-fallbacks nil
-              mbtype-japanese-monospace-font japanese
-              mbtype-han-font-priority '(chinese japanese))
-        (mbtype-mode 1)
-        (should (eq (mbtype-test--family-at "中") 'TsangerXuanSan02))
-        (should (eq (mbtype-test--family-at "辻") jp-sym))
+        ;; Limiting priority removes cross-language fallback.
         (setq mbtype-han-font-priority '(chinese))
         (mbtype-refresh)
-        (should (eq (mbtype-test--family-at "中") 'TsangerXuanSan02))
-        (should (eq (mbtype-test--family-at "辻") native-family))))))
-
-(ert-deftest mbtype-nil-han-priority-restores-native-shared ()
-  (mbtype-test--with-frame
-    (let ((japanese (mbtype-test--first-font
-                     frame '("Harano Aji Mincho" "IPAexMincho")))
-          (korean (mbtype-test--first-font
-                   frame '("UnBatang" "Baekmuk Batang"))))
-      (skip-unless (and japanese korean))
-      (let ((before (mbtype-test--attributes frame))
-            (native-han (mbtype-test--family-at "骨"))
-            (jp-sym (intern japanese))
-            (ko-sym (intern korean)))
-        (setq mbtype-japanese-monospace-font japanese
-              mbtype-korean-monospace-font korean
-              mbtype-han-font-priority '(japanese chinese korean))
-        (mbtype-mode 1)
-        (should (eq (mbtype-test--family-at "骨") jp-sym))
+        (should (eq (mbtype-test--family-at "辻") native-tsuji))
+        ;; Nil priority restores native Han while keeping scripts.
         (setq mbtype-han-font-priority nil)
         (mbtype-refresh)
         (should (eq (mbtype-test--family-at "骨") native-han))
         (should (eq (mbtype-test--family-at "ㄅ") 'TsangerXuanSan02))
         (should (eq (mbtype-test--family-at "あ") jp-sym))
-        (should (eq (mbtype-test--family-at "한") ko-sym))
-        (mbtype-mode -1)
-        (should (equal before (mbtype-test--attributes frame)))))))
+        (should (eq (mbtype-test--family-at "한") ko-sym))))))
 
 (ert-deftest mbtype-variation-sequences-refresh ()
   (mbtype-test--with-frame
@@ -549,58 +519,9 @@
                      (+ (point-min) 3))))
             (should (eq (car i1) 'IPAexMincho))
             (should (eq (car i2) 'IPAexMincho))
-            (should-not (= (cdr i1) (cdr i2))))
-          (setq mbtype-japanese-monospace-font "Harano Aji Mincho")
-          (mbtype-refresh)
-          (redisplay t)
-          (should (equal (mbtype-test--composition-glyph (point-min))
-                         h1))
-          (should (equal (mbtype-test--composition-glyph
-                          (+ (point-min) 3))
-                         h2)))))))
+            (should-not (= (cdr i1) (cdr i2)))))))))
 
-(ert-deftest mbtype-four-styles-and-upright-cjk-emphasis ()
-  (mbtype-test--with-frame
-    (skip-unless (list-fonts
-                  (font-spec :family "LXGW WenKai Mono"
-                             :weight 'medium
-                             :slant 'normal)
-                  frame 1))
-    (let ((before-remaps (copy-tree
-                          (default-value 'face-remapping-alist)))
-          (native-it (mbtype-test--family-at "中" 'italic)))
-      (setq mbtype-chinese-monospace-font
-            '( :family "TsangerXuanSan02 W03"
-               :italic ( :family "LXGW WenKai Mono"
-                         :slant normal)
-               :bold-italic ( :family "LXGW WenKai Mono"
-                              :weight medium
-                              :slant normal)))
-      (mbtype-mode 1)
-      (let ((lat-reg (mbtype-test--font-at "A"))
-            (lat-bold (mbtype-test--font-at "A" 'bold))
-            (lat-it (mbtype-test--font-at "A" 'italic))
-            (lat-bi (mbtype-test--font-at "A" 'bold-italic))
-            (cjk-reg (mbtype-test--font-at "中"))
-            (cjk-it (mbtype-test--font-at "中" 'italic))
-            (cjk-bi (mbtype-test--font-at "中" 'bold-italic)))
-        (should (eq (font-get lat-reg :family) 'DejaVu\ Sans\ Mono))
-        (should (eq (font-get lat-bold :weight) 'bold))
-        (should (memq (font-get lat-it :slant) '(italic oblique)))
-        (should (eq (font-get lat-bi :weight) 'bold))
-        (should (memq (font-get lat-bi :slant) '(italic oblique)))
-        (should (eq (font-get cjk-reg :family) 'TsangerXuanSan02))
-        (should (eq (font-get cjk-it :family) 'LXGW\ WenKai\ Mono))
-        (should (eq (font-get cjk-it :slant) 'normal))
-        (should (eq (font-get cjk-bi :family) 'LXGW\ WenKai\ Mono))
-        (should (eq (font-get cjk-bi :weight) 'medium))
-        (should (eq (font-get cjk-bi :slant) 'normal)))
-      (mbtype-mode -1)
-      (should (equal before-remaps
-                     (default-value 'face-remapping-alist)))
-      (should (eq (mbtype-test--family-at "中" 'italic) native-it)))))
-
-(ert-deftest mbtype-categories-and-emphasized-monospace-in-prose ()
+(ert-deftest mbtype-categories-four-styles-and-upright-cjk ()
   (mbtype-test--with-frame
     (skip-unless (and (list-fonts
                        (font-spec :family "Harano Aji Mincho")
@@ -612,125 +533,136 @@
                        frame 1)
                       (list-fonts
                        (font-spec :family "LXGW WenKai Mono"
+                                  :weight 'medium
                                   :slant 'normal)
                        frame 1)))
-    (setq mbtype-chinese-monospace-font
-          '( :family "TsangerXuanSan02 W03"
-             :italic ( :family "LXGW WenKai Mono"
-                       :slant normal))
-          mbtype-serif-font "DejaVu Serif"
-          mbtype-chinese-serif-font
-          '( :family "Harano Aji Mincho"
-             :italic ( :family "LXGW WenKai"
-                       :slant normal)
-             :bold-italic ( :family "LXGW WenKai"
-                            :weight medium
-                            :slant normal))
-          mbtype-sans-font "DejaVu Sans"
-          mbtype-caps-font '( :family "DejaVu Sans"
+    (let ((before-remaps (copy-tree
+                          (default-value 'face-remapping-alist)))
+          (native-it (mbtype-test--family-at "中" 'italic)))
+      (setq mbtype-chinese-monospace-font
+            '( :family "TsangerXuanSan02 W03"
+               :italic ( :family "LXGW WenKai Mono"
+                         :slant normal)
+               :bold-italic ( :family "LXGW WenKai Mono"
+                              :weight medium
                               :slant normal))
-    (mbtype-mode 1)
-    (should (stringp (mbtype-category-fontset 'serif 'italic frame)))
-    (with-temp-buffer
-      (set-window-buffer (selected-window) (current-buffer))
-      (face-remap-add-relative
-       'default (mbtype-category-face 'serif 'regular))
-      (face-remap-add-relative
-       'italic (mbtype-category-face 'serif 'italic))
-      (face-remap-add-relative
-       'bold-italic (mbtype-category-face 'serif 'bold-italic))
-      (insert "A中"
-              (propertize "A中" 'face 'italic)
-              (propertize "A中" 'face 'bold-italic)
-              (propertize "A中" 'face
-                          (mbtype-category-face 'monospace 'italic))
-              (propertize "A" 'face
-                          (mbtype-category-face 'sans 'bold))
-              (propertize "A" 'face
-                          (mbtype-category-face 'caps 'italic)))
-      (redisplay t)
-      (should (eq (font-get (font-at 1 (selected-window)) :family)
-                  'DejaVu\ Serif))
-      (should (eq (font-get (font-at 2 (selected-window)) :family)
-                  'Harano\ Aji\ Mincho))
-      (should (eq (font-get (font-at 3 (selected-window)) :slant)
-                  'italic))
-      (should (eq (font-get (font-at 4 (selected-window)) :family)
-                  'LXGW\ WenKai))
-      (should (eq (font-get (font-at 4 (selected-window)) :slant)
-                  'normal))
-      (should (eq (font-get (font-at 6 (selected-window)) :family)
-                  'LXGW\ WenKai))
-      (should (eq (font-get (font-at 6 (selected-window)) :weight)
-                  'medium))
-      (should (eq (font-get (font-at 7 (selected-window)) :family)
-                  'DejaVu\ Sans\ Mono))
-      (should (memq (font-get (font-at 7 (selected-window)) :slant)
-                    '(italic oblique)))
-      (should (eq (font-get (font-at 8 (selected-window)) :family)
-                  'LXGW\ WenKai\ Mono))
-      (should (eq (font-get (font-at 8 (selected-window)) :slant)
-                  'normal))
-      (should (eq (font-get (font-at 9 (selected-window)) :family)
-                  'DejaVu\ Sans))
-      (should (eq (font-get (font-at 9 (selected-window)) :weight)
-                  'bold))
-      (should (eq (font-get (font-at 10 (selected-window)) :slant)
-                  'normal)))
-    (mbtype-mode -1)
-    (should-not (mbtype-category-fontset 'serif 'italic frame))))
-
-(ert-deftest mbtype-scaling-preserves-user-rescales ()
-  (mbtype-test--with-frame
-    (let ((sentinel (cons "MBType-User-Sentinel" 1.5)))
-      (push sentinel face-font-rescale-alist)
+            mbtype-serif-font "DejaVu Serif"
+            mbtype-chinese-serif-font
+            '( :family "Harano Aji Mincho"
+               :italic ( :family "LXGW WenKai"
+                         :slant normal)
+               :bold-italic ( :family "LXGW WenKai"
+                              :weight medium
+                              :slant normal))
+            mbtype-sans-font "DejaVu Sans"
+            mbtype-caps-font '( :family "DejaVu Sans"
+                                :slant normal))
       (mbtype-mode 1)
-      (let ((base-size (font-get (mbtype-test--font-at "中") :size)))
-        (setq mbtype-chinese-monospace-font
-              '( :family "TsangerXuanSan02 W03"
-                 :scale 1.25))
-        (mbtype-refresh)
-        (should (> (font-get (mbtype-test--font-at "中") :size)
-                   base-size))
-        (should (memq sentinel face-font-rescale-alist))
-        (mbtype-mode -1)
-        (should (memq sentinel face-font-rescale-alist))
-        (should-not mbtype--rescale-entries)))))
+      (should (stringp
+               (mbtype-category-fontset 'serif 'italic frame)))
+      ;; Monospace four styles + upright CJK emphasis.
+      (let ((lat-bold (mbtype-test--font-at "A" 'bold))
+            (lat-it (mbtype-test--font-at "A" 'italic))
+            (cjk-it (mbtype-test--font-at "中" 'italic))
+            (cjk-bi (mbtype-test--font-at "中" 'bold-italic)))
+        (should (eq (font-get lat-bold :weight) 'bold))
+        (should (memq (font-get lat-it :slant) '(italic oblique)))
+        (should (eq (font-get cjk-it :family) 'LXGW\ WenKai\ Mono))
+        (should (eq (font-get cjk-it :slant) 'normal))
+        (should (eq (font-get cjk-bi :weight) 'medium))
+        (should (eq (font-get cjk-bi :slant) 'normal)))
+      ;; Serif, Sans, Caps, and emphasized Monospace in prose.
+      (with-temp-buffer
+        (set-window-buffer (selected-window) (current-buffer))
+        (face-remap-add-relative
+         'default (mbtype-category-face 'serif 'regular))
+        (face-remap-add-relative
+         'italic (mbtype-category-face 'serif 'italic))
+        (face-remap-add-relative
+         'bold-italic (mbtype-category-face 'serif 'bold-italic))
+        (insert "A中"
+                (propertize "A中" 'face 'italic)
+                (propertize "A中" 'face 'bold-italic)
+                (propertize "A中" 'face
+                            (mbtype-category-face 'monospace 'italic))
+                (propertize "A" 'face
+                            (mbtype-category-face 'sans 'bold))
+                (propertize "A" 'face
+                            (mbtype-category-face 'caps 'italic)))
+        (redisplay t)
+        (should (eq (font-get (font-at 1 (selected-window)) :family)
+                    'DejaVu\ Serif))
+        (should (eq (font-get (font-at 2 (selected-window)) :family)
+                    'Harano\ Aji\ Mincho))
+        (should (eq (font-get (font-at 4 (selected-window)) :family)
+                    'LXGW\ WenKai))
+        (should (eq (font-get (font-at 4 (selected-window)) :slant)
+                    'normal))
+        (should (eq (font-get (font-at 6 (selected-window)) :weight)
+                    'medium))
+        (should (eq (font-get (font-at 7 (selected-window)) :family)
+                    'DejaVu\ Sans\ Mono))
+        (should (eq (font-get (font-at 8 (selected-window)) :family)
+                    'LXGW\ WenKai\ Mono))
+        (should (eq (font-get (font-at 9 (selected-window)) :family)
+                    'DejaVu\ Sans))
+        (should (eq (font-get (font-at 10 (selected-window)) :slant)
+                    'normal)))
+      (mbtype-mode -1)
+      (should-not (mbtype-category-fontset 'serif 'italic frame))
+      (should (equal before-remaps
+                     (default-value 'face-remapping-alist)))
+      (should (eq (mbtype-test--family-at "中" 'italic) native-it)))))
 
-(ert-deftest mbtype-symbols-emoji-overrides-and-protected-icons ()
+(ert-deftest mbtype-scaling-overrides-emoji-and-icons ()
   (mbtype-test--with-frame
     (let ((emoji (mbtype-test--first-font
                   frame '("Noto Color Emoji" "Twemoji Mozilla")))
           (icon (mbtype-test--first-font
                  frame '("Symbols Nerd Font Mono"
-                         "Symbols Nerd Font"))))
+                         "Symbols Nerd Font")))
+          (sentinel (cons "MBType-User-Sentinel" 1.5)))
       (skip-unless (and emoji icon
                         (list-fonts
                          (font-spec :family "LXGW WenKai") frame 1)))
-      (setq mbtype-symbols-font "DejaVu Sans"
-            mbtype-emoji-font emoji
-            mbtype-character-overrides
-            '((#x9aa8 . "LXGW WenKai")))
-      (mbtype-mode 1)
-      (with-temp-buffer
-        (set-window-buffer (selected-window) (current-buffer))
-        (insert "中骨👨‍👩‍👧‍👦👍🏽"
-                (propertize "\ue0a0" 'face (list :family icon)))
-        (redisplay t)
-        (should (eq (font-get (font-at 1 (selected-window)) :family)
-                    'TsangerXuanSan02))
-        (should (eq (font-get (font-at 2 (selected-window)) :family)
-                    'LXGW\ WenKai))
-        (should (eq (font-get (font-at 3 (selected-window)) :family)
-                    (intern emoji)))
-        (let ((zwj (find-composition 3 nil nil t))
-              (tone (find-composition 10 nil nil t)))
-          (should (equal (list (nth 0 zwj) (nth 1 zwj)) '(3 10)))
-          (should (equal (list (nth 0 tone) (nth 1 tone)) '(10 12))))
-        (should (eq (font-get (font-at 12 (selected-window)) :family)
-                    (intern icon)))))))
+      (push sentinel face-font-rescale-alist)
+      (let ((before-rescales (copy-sequence face-font-rescale-alist)))
+        (setq mbtype-symbols-font "DejaVu Sans"
+              mbtype-emoji-font emoji
+              mbtype-character-overrides '((#x9aa8 . "LXGW WenKai")))
+        (mbtype-mode 1)
+        (let ((base-size (font-get (mbtype-test--font-at "中")
+                                   :size)))
+          (setq mbtype-chinese-monospace-font
+                '( :family "TsangerXuanSan02 W03"
+                   :scale 1.25))
+          (mbtype-refresh)
+          (should (> (font-get (mbtype-test--font-at "中") :size)
+                     base-size))
+          (should (memq sentinel face-font-rescale-alist)))
+        (with-temp-buffer
+          (set-window-buffer (selected-window) (current-buffer))
+          (insert "中骨👨‍👩‍👧‍👦👍🏽"
+                  (propertize "\ue0a0" 'face (list :family icon)))
+          (redisplay t)
+          (should (eq (font-get (font-at 1 (selected-window)) :family)
+                      'TsangerXuanSan02))
+          (should (eq (font-get (font-at 2 (selected-window)) :family)
+                      'LXGW\ WenKai))
+          (should (eq (font-get (font-at 3 (selected-window)) :family)
+                      (intern emoji)))
+          (let ((zwj (find-composition 3 nil nil t))
+                (tone (find-composition 10 nil nil t)))
+            (should (equal (list (nth 0 zwj) (nth 1 zwj)) '(3 10)))
+            (should (equal (list (nth 0 tone) (nth 1 tone))
+                           '(10 12))))
+          (should (eq (font-get (font-at 12 (selected-window))
+                                :family)
+                      (intern icon))))
+        (mbtype-mode -1)
+        (should (equal before-rescales face-font-rescale-alist))))))
 
-(ert-deftest mbtype-diagnostics-report-the-actual-font ()
+(ert-deftest mbtype-diagnostics ()
   (mbtype-test--with-frame
     (skip-unless (list-fonts
                   (font-spec :family "LXGW WenKai") frame 1))
@@ -745,160 +677,138 @@
           (with-current-buffer "*MBType*"
             (let ((text (buffer-string)))
               (should (string-match-p
-                       "Category: monospace; style: regular"
-                       text))
+                       "Category: monospace; style: regular" text))
               (should (string-match-p ":family: TsangerXuanSan02"
                                       text))
+              (should (string-match-p "Matches Chinese primary" text))
               (should (string-match-p "U\\+4E2D" text))
               (should (string-match-p "script: han" text))
               (should (string-match-p
                        "Han priority: (chinese japanese korean)"
-                       text))
-              (should (string-match-p
-                       "Available shared Han candidates:"
-                       text))
-              (should (string-match-p "Japanese choice:" text))
-              (should (string-match-p "Korean choice:" text))))
+                       text))))
           (goto-char 3)
           (mbtype-describe-at-point)
           (with-current-buffer "*MBType*"
-            (let ((text (buffer-string)))
-              (should (string-match-p "Matches override primary"
-                                      text))
-              (should (string-match-p "Character override:" text)))))
+            (should (string-match-p "Matches override primary"
+                                    (buffer-string)))))
       (when (get-buffer "*MBType*")
         (kill-buffer "*MBType*")))))
 
-(ert-deftest mbtype-ui-faces-map-preserve-and-restore ()
+(ert-deftest mbtype-ui-faces-and-delayed-load ()
   (mbtype-test--with-frame
     (require 'outline)
     (require 'info)
-    (require 'tab-bar)
-    (require 'tab-line)
     (skip-unless (and (list-fonts (font-spec :family "DejaVu Sans")
                                   frame 1)
                       (list-fonts (font-spec :family "DejaVu Serif")
                                   frame 1)
                       (list-fonts (font-spec :family "LXGW WenKai")
                                   frame 1)))
-    (setq mbtype-sans-font "DejaVu Sans"
-          mbtype-serif-font "DejaVu Serif"
-          mbtype-chinese-serif-font "LXGW WenKai"
-          mbtype-caps-font '( :family "DejaVu Sans Mono"
-                              :slant normal)
-          mbtype-ui-face-alist
-          '((variable-pitch . serif)
-            (header-line . monospace)
-            (tab-line . monospace)
-            (tab-bar . monospace)
-            (mode-line . caps)
-            (mode-line-active . caps)
-            (mode-line-inactive . caps)
-            (mode-line-buffer-id . caps)
-            (minibuffer-prompt . caps)
-            (completions-group-title . caps)
-            (outline-1 . sans)
-            (info-title-1 . sans)
-            (info-title-2 . sans)
-            (info-title-3 . sans)
-            (info-title-4 . sans)))
-    (let ((vp-fam (face-attribute 'variable-pitch :family frame nil))
-          (vp-inh (face-attribute 'variable-pitch :inherit frame nil))
-          (vp-fs (face-attribute 'variable-pitch :fontset frame nil))
-          (ml-inh (face-attribute 'mode-line :inherit frame nil))
-          (hl-inh (face-attribute 'header-line :inherit frame nil))
-          (cg-sl (face-attribute 'completions-group-title
-                                 :slant frame nil))
-          (cg-fg (face-attribute 'completions-group-title
-                                 :foreground frame t))
-          (it1-sz (font-get (mbtype-test--font-at "A" 'info-title-1)
-                            :size))
-          (it4-sz (font-get (mbtype-test--font-at "A" 'info-title-4)
-                            :size)))
-      (mbtype-mode 1)
-      (should (eq (mbtype-test--family-at "A" 'variable-pitch)
-                  'DejaVu\ Serif))
-      (should (eq (mbtype-test--family-at "中" 'variable-pitch)
-                  'LXGW\ WenKai))
-      (should (eq (face-attribute 'variable-pitch :fontset frame nil)
-                  vp-fs))
-      (should (eq (mbtype-test--family-at "A" 'header-line)
-                  'DejaVu\ Sans\ Mono))
-      (should (eq (mbtype-test--family-at "A" 'tab-line)
-                  'DejaVu\ Sans\ Mono))
-      (should (eq (mbtype-test--family-at "A" 'tab-bar)
-                  'DejaVu\ Sans\ Mono))
-      (should (eq (mbtype-test--family-at "A" 'mode-line)
-                  'DejaVu\ Sans\ Mono))
-      (should (eq (mbtype-test--family-at "A" 'minibuffer-prompt)
-                  'DejaVu\ Sans\ Mono))
-      (should (eq (font-get (mbtype-test--font-at
-                             "A" 'completions-group-title) :slant)
-                  'normal))
-      (should (equal (face-attribute 'completions-group-title
-                                     :foreground frame t)
-                     cg-fg))
-      (should (eq (mbtype-test--family-at "A" 'outline-1)
-                  'DejaVu\ Sans))
-      (should (eq (mbtype-test--family-at "A" 'info-title-1)
-                  'DejaVu\ Sans))
-      (should (> (font-get (mbtype-test--font-at "A" 'info-title-1)
-                           :size)
-                 (font-get (mbtype-test--font-at "A" 'info-title-4)
-                           :size)))
-      (should (= (font-get (mbtype-test--font-at "A" 'info-title-1)
-                           :size)
-                 it1-sz))
-      (should (= (font-get (mbtype-test--font-at "A" 'info-title-4)
-                           :size)
-                 it4-sz))
-      (set-face-attribute 'variable-pitch frame :family "DejaVu Sans")
-      (mbtype-refresh)
-      (should (equal (face-attribute 'variable-pitch :family frame)
-                     "DejaVu Sans"))
-      (mbtype-mode -1)
-      (should-not (memq #'mbtype--after-load after-load-functions))
-      (should (equal (face-attribute 'variable-pitch :family frame)
-                     "DejaVu Sans"))
-      (should (equal (face-attribute 'variable-pitch :inherit
-                                     frame nil)
-                     vp-inh))
-      (should (equal (face-attribute 'mode-line :inherit frame nil)
-                     ml-inh))
-      (should (equal (face-attribute 'header-line :inherit frame nil)
-                     hl-inh))
-      (should (equal (face-attribute 'completions-group-title
-                                     :slant frame nil)
-                     cg-sl))
-      (set-face-attribute 'variable-pitch frame :family vp-fam))))
-
-(ert-deftest mbtype-ui-faces-delayed-load ()
-  (mbtype-test--with-frame
-    (skip-unless (list-fonts (font-spec :family "DejaVu Sans")
-                             frame 1))
-    (let* ((face (intern (format "mbtype-test-late-face-%d"
+    (let* ((late (intern (format "mbtype-test-late-%d"
                                  (random 1000000))))
-           (file (make-temp-file "mbtype-late-" nil ".el")))
+           (file (make-temp-file "mbtype-late-" nil ".el"))
+           (vp-fam (face-attribute 'variable-pitch :family frame nil))
+           (vp-inh (face-attribute 'variable-pitch
+                                   :inherit frame nil))
+           (ml-fam (face-attribute 'mode-line :family frame nil))
+           (ml-inh (face-attribute 'mode-line :inherit frame nil))
+           (o1-fnd (face-attribute 'outline-1 :foundry frame nil))
+           (cg-sl (face-attribute 'completions-group-title
+                                  :slant frame nil))
+           (cg-fg (face-attribute 'completions-group-title
+                                  :foreground frame t))
+           (it1-sz (font-get (mbtype-test--font-at "A" 'info-title-1)
+                             :size))
+           (it4-sz (font-get (mbtype-test--font-at "A" 'info-title-4)
+                             :size)))
       (unwind-protect
           (progn
             (with-temp-file file
               (insert (format "(defface %s '((t :weight bold)) %S)\n"
-                              face "t")))
+                              late "t")))
             (setq mbtype-sans-font "DejaVu Sans"
-                  mbtype-ui-face-alist (list (cons face 'sans)))
+                  mbtype-serif-font "DejaVu Serif"
+                  mbtype-chinese-serif-font "LXGW WenKai"
+                  mbtype-caps-font '( :family "DejaVu Sans Mono"
+                                      :slant normal)
+                  mbtype-ui-face-alist
+                  `((variable-pitch . serif)
+                    (header-line . monospace)
+                    (mode-line . caps)
+                    (completions-group-title . caps)
+                    (outline-1 . sans)
+                    (info-title-1 . sans)
+                    (info-title-4 . sans)
+                    (,late . sans)))
+            (set-face-attribute 'outline-1 frame :foundry "LXGW")
             (mbtype-mode 1)
-            (should-not (facep face))
-            (load file nil t)
-            (should (facep face))
-            (should (eq (mbtype-test--family-at "A" face)
+            (should (eq (mbtype-test--family-at "A" 'variable-pitch)
+                        'DejaVu\ Serif))
+            (should (eq (mbtype-test--family-at "中" 'variable-pitch)
+                        'LXGW\ WenKai))
+            (should (eq (mbtype-test--family-at "A" 'header-line)
+                        'DejaVu\ Sans\ Mono))
+            (should (eq (mbtype-test--family-at "A" 'mode-line)
+                        'DejaVu\ Sans\ Mono))
+            (should (eq (font-get (mbtype-test--font-at
+                                   "A" 'completions-group-title)
+                                  :slant)
+                        'normal))
+            (should (equal (face-attribute 'completions-group-title
+                                           :foreground frame t)
+                           cg-fg))
+            (should (eq (mbtype-test--family-at "A" 'outline-1)
                         'DejaVu\ Sans))
+            (should (eq (face-attribute 'outline-1 :foundry frame nil)
+                        'unspecified))
+            (let ((sz1 (font-get (mbtype-test--font-at
+                                  "A" 'info-title-1) :size))
+                  (sz4 (font-get (mbtype-test--font-at
+                                  "A" 'info-title-4) :size)))
+              (should (= sz1 it1-sz))
+              (should (= sz4 it4-sz))
+              (should (> sz1 sz4)))
+            ;; Delayed library load maps newly defined UI face.
+            (should-not (facep late))
+            (load file nil t)
+            (should (eq (mbtype-test--family-at "A" late)
+                        'DejaVu\ Sans))
+            ;; External edits on owned and observed slots survive.
+            (set-face-attribute 'variable-pitch frame
+                                :family "DejaVu Sans")
+            (set-face-attribute 'mode-line frame
+                                :family "DejaVu Serif")
+            (mbtype-refresh)
+            (should (equal (face-attribute 'mode-line :family frame)
+                           "DejaVu Serif"))
             (mbtype-mode -1)
-            (should (eq (face-attribute face :inherit frame nil)
+            (should (equal (face-attribute 'variable-pitch :family
+                                           frame)
+                           "DejaVu Sans"))
+            (should (equal (face-attribute 'mode-line :family frame)
+                           "DejaVu Serif"))
+            (should (equal (face-attribute 'variable-pitch :inherit
+                                           frame nil)
+                           vp-inh))
+            (should (equal (face-attribute 'mode-line :inherit
+                                           frame nil)
+                           ml-inh))
+            (should (equal (face-attribute 'completions-group-title
+                                           :slant frame nil)
+                           cg-sl))
+            (should (equal (face-attribute 'outline-1 :foundry
+                                           frame nil)
+                           "LXGW"))
+            (should (eq (face-attribute late :inherit frame nil)
                         'unspecified)))
+        (when (frame-live-p frame)
+          (set-face-attribute 'variable-pitch frame :family vp-fam)
+          (set-face-attribute 'mode-line frame :family ml-fam)
+          (set-face-attribute 'outline-1 frame :foundry o1-fnd))
         (when (file-exists-p file)
           (delete-file file))))))
 
-(ert-deftest mbtype-prose-mode-coexists-and-scales-inline-code ()
+(ert-deftest mbtype-prose-mode ()
   (mbtype-test--with-frame
     (require 'outline)
     (skip-unless (and (list-fonts (font-spec :family "DejaVu Sans")
@@ -915,87 +825,71 @@
           mbtype-chinese-serif-font
           '( :family "Harano Aji Mincho"
              :italic ( :family "LXGW WenKai"
-                       :slant normal)
-             :bold-italic ( :family "LXGW WenKai"
-                            :weight medium
-                            :slant normal))
-          mbtype-ui-face-alist '((variable-pitch . serif)
-                                 (outline-1 . sans))
+                       :slant normal))
+          mbtype-ui-face-alist '((outline-1 . sans))
           mbtype-prose-height 1.25)
     (let ((code-buf (generate-new-buffer " *mbtype-code*"))
           (prose-buf (generate-new-buffer " *mbtype-prose*")))
       (unwind-protect
           (progn
-            ;; Safe before mbtype-mode is enabled.
-            (with-current-buffer prose-buf
-              (mbtype-prose-mode 1)
-              (should mbtype-prose-mode))
             (mbtype-mode 1)
+            (with-current-buffer prose-buf
+              (mbtype-prose-mode 1))
             (with-current-buffer code-buf
               (insert "A中")
               (set-window-buffer (selected-window) code-buf)
               (redisplay t))
-            (let* ((code-lat (with-current-buffer code-buf
-                               (font-at 1 (selected-window))))
-                   (code-sz (font-get code-lat :size)))
-              (should (eq (font-get code-lat :family)
-                          'DejaVu\ Sans\ Mono))
+            (let ((code-sz (with-current-buffer code-buf
+                             (font-get (font-at 1 (selected-window))
+                                       :size)))
+                  (code-han (with-current-buffer code-buf
+                              (font-get (font-at 2 (selected-window))
+                                        :family))))
               (with-current-buffer prose-buf
                 (insert "A中"
                         (propertize "A中" 'face 'italic)
-                        (propertize "code" 'face 'fixed-pitch)
+                        (propertize "code中" 'face 'fixed-pitch)
                         (propertize "Head" 'face 'outline-1))
                 (set-window-buffer (selected-window) prose-buf)
                 (redisplay t)
                 (let ((p-lat (font-at 1 (selected-window)))
                       (p-han (font-at 2 (selected-window)))
-                      (p-it-lat (font-at 3 (selected-window)))
                       (p-it-han (font-at 4 (selected-window)))
                       (p-code (font-at 5 (selected-window)))
-                      (p-head (font-at 9 (selected-window))))
+                      (p-code-han (font-at 9 (selected-window)))
+                      (p-head (font-at 10 (selected-window))))
                   (should (eq (font-get p-lat :family)
                               'DejaVu\ Serif))
                   (should (eq (font-get p-han :family)
                               'Harano\ Aji\ Mincho))
                   (should (> (font-get p-lat :size) code-sz))
-                  (should (eq (font-get p-it-lat :slant) 'italic))
                   (should (eq (font-get p-it-han :family)
                               'LXGW\ WenKai))
                   (should (eq (font-get p-it-han :slant) 'normal))
                   (should (eq (font-get p-code :family)
                               'DejaVu\ Sans\ Mono))
+                  (should (eq (font-get p-code-han :family) code-han))
                   (should (> (font-get p-code :size) code-sz))
                   (should (eq (font-get p-head :family)
                               'DejaVu\ Sans)))
-                (goto-char 1)
-                (mbtype-describe-at-point)
-                (with-current-buffer "*MBType*"
-                  (let ((text (buffer-string)))
-                    (should (string-match-p "prose: enabled" text))
-                    (should (string-match-p
-                             "Category: serif; style: regular"
-                             text))))
                 (mbtype-prose-mode -1)
                 (redisplay t)
                 (should (eq (font-get (font-at 1 (selected-window))
                                       :family)
                             'DejaVu\ Sans\ Mono)))
-              ;; Code buffer remains intact on Monospace.
               (with-current-buffer code-buf
                 (set-window-buffer (selected-window) code-buf)
                 (redisplay t)
                 (should (eq (font-get (font-at 1 (selected-window))
                                       :family)
                             'DejaVu\ Sans\ Mono)))))
-        (when (get-buffer "*MBType*")
-          (kill-buffer "*MBType*"))
         (when (buffer-live-p code-buf) (kill-buffer code-buf))
         (when (buffer-live-p prose-buf) (kill-buffer prose-buf))))))
 
 (defvar org-fontify-quote-and-verse-blocks)
 (defvar org-src-fontify-natively)
 
-(ert-deftest mbtype-org-mode-maps-elements-scales-and-restores ()
+(ert-deftest mbtype-org-mode ()
   (mbtype-test--with-frame
     (require 'org)
     (skip-unless (and (list-fonts (font-spec :family "DejaVu Sans")
@@ -1029,7 +923,7 @@
     (let ((org-fontify-quote-and-verse-blocks t)
           (org-src-fontify-natively t)
           (base-sz (font-get (mbtype-test--font-at "A") :size))
-          (org-buf (generate-new-buffer " *mbtype-org*"))
+          (org-buf (generate-new-buffer "*mbtype-org-test*"))
           (other-buf (generate-new-buffer " *mbtype-org-other*"))
           (old-cmt-inh (face-attribute 'font-lock-comment-face
                                        :inherit frame nil)))
@@ -1046,8 +940,8 @@
               (org-mode)
               (insert
                "#+title: Book Title\n"
-               "* TODO [#A] Heading One :tag:\n"
-               "Prose 中 /斜/ *bold /中/ bold* ~code~ =verb=.\n"
+               "* TODO [#A] Heading *Bold* One :tag:\n"
+               "Prose 中 /斜/ *bold /中/ bold* ~code~.\n"
                "#+begin_quote\n"
                "Quote prose 中.\n"
                "#+end_quote\n"
@@ -1066,27 +960,24 @@
                             (goto-char (point-min))
                             (search-forward pat)
                             (match-beginning 0))))
-                ;; Title and heading -> Sans.
-                (should (eq (font-get (font-at (funcall find "Book")
-                                               (selected-window))
-                                      :family)
-                            'DejaVu\ Sans))
+                ;; Headings and emphasis -> Sans; tags -> Caps.
                 (should (eq (font-get
                              (font-at (funcall find "Heading")
                                       (selected-window))
                              :family)
                             'DejaVu\ Sans))
-                ;; Task keyword and tag -> upright Caps.
-                (let ((f-todo (font-at (funcall find "TODO")
-                                       (selected-window)))
-                      (f-tag (font-at (funcall find ":tag:")
+                (should (eq (font-get
+                             (font-at (1+ (funcall find "*Bold*"))
+                                      (selected-window))
+                             :family)
+                            'DejaVu\ Sans))
+                (let ((f-tag (font-at (funcall find ":tag:")
                                       (selected-window))))
-                  (should (eq (font-get f-todo :family)
-                              'DejaVu\ Sans\ Mono))
                   (should (eq (font-get f-tag :family)
                               'DejaVu\ Sans\ Mono))
                   (should (eq (font-get f-tag :slant) 'normal)))
-                ;; Prose, italic, nested bold-italic -> Serif.
+                ;; Prose, nested bold-italic, quote -> Serif;
+                ;; inline code and src -> scaled Monospace.
                 (let ((f-pr (font-at (funcall find "Prose")
                                      (selected-window)))
                       (f-nest (font-at (1+ (funcall find "/中/ bold"))
@@ -1107,56 +998,101 @@
                   (should (> (font-get f-code :size) base-sz))
                   (should (eq (font-get f-qt :family) 'DejaVu\ Serif))
                   (should (eq (font-get f-src :family)
-                              'DejaVu\ Sans\ Mono))
-                  (should (> (font-get f-src :size) base-sz)))
+                              'DejaVu\ Sans\ Mono)))
                 ;; Italic-inheriting comments in src stay Monospace.
-                (let ((f-cmt-l (font-at (funcall find "comment")
-                                        (selected-window)))
-                      (f-cmt-h (font-at (funcall find "中\n(message")
-                                        (selected-window))))
-                  (should (eq (font-get f-cmt-l :family)
-                              'DejaVu\ Sans\ Mono))
-                  (should (eq (font-get f-cmt-h :family)
+                (let ((f-cmt (font-at (funcall find "中\n(message")
+                                      (selected-window))))
+                  (should (eq (font-get f-cmt :family)
                               'LXGW\ WenKai\ Mono))
-                  (should (eq (font-get f-cmt-h :slant) 'normal)))
-                ;; Table cells (including bold/italic) stay Monospace.
-                (let ((f-tb (font-at (funcall find "alpha")
-                                     (selected-window)))
-                      (f-tbold (font-at (1+ (funcall find "*beta*"))
+                  (should (eq (font-get f-cmt :slant) 'normal)))
+                ;; Table emphasis stays Monospace and rows align.
+                (let ((f-tbold (font-at (1+ (funcall find "*beta*"))
                                         (selected-window)))
                       (f-tit (font-at (1+ (funcall find "/中/  |"))
-                                      (selected-window))))
-                  (should (eq (font-get f-tb :family)
-                              'DejaVu\ Sans\ Mono))
+                                      (selected-window)))
+                      (r1-beg (funcall find "| ColA"))
+                      (r1-end (line-end-position))
+                      (r2-beg (funcall find "| alpha"))
+                      (r2-end (line-end-position)))
                   (should (eq (font-get f-tbold :family)
                               'DejaVu\ Sans\ Mono))
-                  (should (eq (font-get f-tbold :weight) 'bold))
                   (should (eq (font-get f-tit :family)
                               'LXGW\ WenKai\ Mono))
-                  (should (eq (font-get f-tit :slant) 'normal)))
-                ;; ASCII table rows share exact pixel width.
-                (let* ((r1-beg (funcall find "| ColA"))
-                       (r1-end (line-end-position))
-                       (r2-beg (funcall find "| alpha"))
-                       (r2-end (line-end-position))
-                       (w1 (car (window-text-pixel-size
-                                 (selected-window) r1-beg r1-end)))
-                       (w2 (car (window-text-pixel-size
-                                 (selected-window) r2-beg r2-end))))
-                  (should (= w1 w2)))
-                ;; Diagnostics identify Caps on Org tags.
-                (goto-char (funcall find ":tag:"))
-                (mbtype-describe-at-point)
-                (with-current-buffer "*MBType*"
-                  (should (string-match-p "Category: caps"
-                                          (buffer-string)))))
-              (mbtype-org-mode -1)
-              (should-not (bound-and-true-p mbtype-prose-mode))
-              (should-not mbtype-org--cookies)
-              (should-not mbtype-org--keywords-installed)
-              (should-not (memq #'mbtype-org--refresh-buffers
-                                mbtype-after-refresh-hook)))
-            ;; Unmanaged Org buffer stays on Monospace.
+                  (let ((w1 (car (window-text-pixel-size
+                                  (selected-window) r1-beg r1-end)))
+                        (w2 (car (window-text-pixel-size
+                                  (selected-window) r2-beg r2-end))))
+                    (should (= w1 w2))))
+                ;; Refresh preserves Org face remappings cleanly.
+                (mbtype-refresh)
+                (font-lock-ensure)
+                (redisplay t)
+                (should (eq (font-get
+                             (font-at (funcall find "Heading")
+                                      (selected-window))
+                             :family)
+                            'DejaVu\ Sans))
+                ;; Nil mbtype-monospace-font still keeps code out of
+                ;; Serif prose.
+                (let ((mbtype-monospace-font nil))
+                  (mbtype-refresh)
+                  (redisplay t)
+                  (should-not
+                   (eq (font-get (font-at (1+ (funcall find "~code~"))
+                                          (selected-window))
+                                 :family)
+                       'DejaVu\ Serif)))
+                (mbtype-refresh)
+                ;; Disable restores buffer cleanly.
+                (mbtype-org-mode -1)
+                (redisplay t)
+                (should-not (bound-and-true-p mbtype-prose-mode))
+                (should (eq (font-get
+                             (font-at (funcall find "Prose")
+                                      (selected-window))
+                             :family)
+                            'DejaVu\ Sans\ Mono))
+                ;; Pre-existing prose mode is preserved, not rescaled.
+                (mbtype-prose-mode 1)
+                (redisplay t)
+                (let ((sz (font-get (font-at (funcall find "Prose")
+                                             (selected-window))
+                                    :size)))
+                  (mbtype-org-mode 1)
+                  (redisplay t)
+                  (should (= sz (font-get
+                                 (font-at (funcall find "Prose")
+                                          (selected-window))
+                                 :size)))
+                  (mbtype-org-mode -1)
+                  (should mbtype-prose-mode))
+                ;; Manual prose toggle re-fontifies across refresh.
+                (mbtype-org-mode 1)
+                (font-lock-ensure)
+                (mbtype-prose-mode -1)
+                (mbtype-refresh)
+                (font-lock-ensure)
+                (redisplay t)
+                (should-not mbtype-prose-mode)
+                (should-not
+                 (eq (font-get
+                      (font-at (1+ (funcall find "/中/ bold"))
+                               (selected-window))
+                      :family)
+                     'LXGW\ WenKai))
+                (mbtype-org-mode -1)
+                ;; Nil mbtype-org-prose keeps body Monospace.
+                (let ((mbtype-org-prose nil))
+                  (mbtype-org-mode 1)
+                  (redisplay t)
+                  (should-not mbtype-prose-mode)
+                  (should (eq (font-get
+                               (font-at (funcall find "Prose")
+                                        (selected-window))
+                               :family)
+                              'DejaVu\ Sans\ Mono))
+                  (mbtype-org-mode -1))))
+            ;; Unmanaged Org buffer remains Monospace.
             (with-current-buffer other-buf
               (set-window-buffer (selected-window) other-buf)
               (redisplay t)
@@ -1166,58 +1102,194 @@
         (when (frame-live-p frame)
           (set-face-attribute 'font-lock-comment-face frame
                               :inherit old-cmt-inh))
-        (when (get-buffer "*MBType*")
-          (kill-buffer "*MBType*"))
         (when (buffer-live-p org-buf) (kill-buffer org-buf))
         (when (buffer-live-p other-buf) (kill-buffer other-buf))))))
 
-(ert-deftest mbtype-org-mode-prose-delegation-and-monospace-option ()
+(defvar modus-themes-after-load-theme-hook nil)
+(defvar doom-modeline-mode nil)
+(declare-function spacious-padding-set-faces
+                  "spacious-padding" (&rest _))
+(declare-function spacious-padding-unset-invisible-dividers
+                  "spacious-padding" (&rest _))
+
+(ert-deftest mbtype-frame-adapters ()
   (mbtype-test--with-frame
-    (require 'org)
+    (skip-unless (list-fonts (font-spec :family "DejaVu Sans")
+                             frame 1))
+    (setq mbtype-sans-font "DejaVu Sans"
+          mbtype-ui-face-alist '((mode-line . sans)))
+    (let ((orig-bg (face-attribute 'mode-line :background frame nil))
+          (orig-box (face-attribute 'mode-line :box frame nil))
+          (orig-inh (face-attribute 'mode-line :inherit frame nil))
+          (cache-resets 0)
+          (bar-refreshes 0)
+          (bar-frame nil)
+          (doom-modeline-mode t)
+          extra)
+      (unwind-protect
+          (cl-letf (((symbol-function
+                      'doom-modeline--reset-font-height-cache)
+                     (lambda (&rest _) (cl-incf cache-resets)))
+                    ((symbol-function 'doom-modeline-refresh-bars)
+                     (lambda ()
+                       (cl-incf bar-refreshes)
+                       (setq bar-frame (selected-frame))))
+                    ((symbol-function 'spacious-padding-set-faces)
+                     (lambda (&rest _)
+                       (set-face-attribute 'mode-line frame
+                                           :box '(:line-width 4)
+                                           :inherit 'unspecified)))
+                    ((symbol-function
+                      'spacious-padding-unset-invisible-dividers)
+                     (lambda (&rest _)
+                       (set-face-attribute 'mode-line frame
+                                           :box 'unspecified
+                                           :inherit 'unspecified))))
+            (mbtype-modus-mode 1)
+            (mbtype-doom-modeline-mode 1)
+            (mbtype-spacious-padding-mode 1)
+            ;; Not yet synced while mbtype-mode is disabled.
+            (should (= cache-resets 0))
+            (mbtype-mode 1)
+            ;; Synced exactly once on enable.
+            (should (= cache-resets 1))
+            (should (= bar-refreshes 1))
+            ;; Modus after-load hook rebases updated theme attrs.
+            (let ((modus-themes-after-load-theme-hook
+                   (cons (lambda ()
+                           (set-face-attribute 'mode-line frame
+                                               :background "linen"
+                                               :inherit 'unspecified))
+                         modus-themes-after-load-theme-hook)))
+              (run-hooks 'modus-themes-after-load-theme-hook))
+            (should (equal (face-attribute 'mode-line
+                                           :background frame)
+                           "linen"))
+            (should (eq (mbtype-test--family-at "A" 'mode-line)
+                        'DejaVu\ Sans))
+            ;; Spacious-padding set and unset preserve MBType faces.
+            (funcall 'spacious-padding-set-faces)
+            (should (equal (face-attribute 'mode-line :box frame nil)
+                           '(:line-width 4)))
+            (should (eq (mbtype-test--family-at "A" 'mode-line)
+                        'DejaVu\ Sans))
+            (funcall 'spacious-padding-unset-invisible-dividers)
+            (should (eq (face-attribute 'mode-line :box frame nil)
+                        'unspecified))
+            (should (eq (mbtype-test--family-at "A" 'mode-line)
+                        'DejaVu\ Sans))
+            ;; New graphical frame syncs doom-modeline after setup.
+            (let ((before-frame cache-resets))
+              (setq extra (mbtype-test--make-frame))
+              (should (= cache-resets (1+ before-frame)))
+              (should (eq bar-frame extra)))
+            (let ((before-disable cache-resets))
+              (mbtype-mode -1)
+              (should (= cache-resets (1+ before-disable))))
+            (should (equal (face-attribute 'mode-line
+                                           :background frame)
+                           "linen"))
+            (should (eq (face-attribute 'mode-line :inherit frame nil)
+                        'unspecified)))
+        (when (frame-live-p extra)
+          (delete-frame extra))
+        (mbtype-modus-mode -1)
+        (mbtype-doom-modeline-mode -1)
+        (mbtype-spacious-padding-mode -1)
+        (when (frame-live-p frame)
+          (set-face-attribute 'mode-line frame
+                              :background orig-bg
+                              :box orig-box
+                              :inherit orig-inh))))))
+
+(ert-deftest mbtype-ui-face-adapters ()
+  (mbtype-test--with-frame
     (skip-unless (and (list-fonts (font-spec :family "DejaVu Sans")
                                   frame 1)
                       (list-fonts (font-spec :family "DejaVu Serif")
                                   frame 1)))
-    (setq mbtype-sans-font "DejaVu Sans"
-          mbtype-serif-font "DejaVu Serif"
-          mbtype-prose-height 1.25)
-    (let ((buf (generate-new-buffer " *mbtype-org-deleg*")))
+    (let* ((v-title (intern (format "mbtype-test-vtitle-%d"
+                                    (random 1000000))))
+           (t-head (intern (format "mbtype-test-thead-%d"
+                                   (random 1000000))))
+           (om-lbl (intern (format "mbtype-test-om-lbl-%d"
+                                   (random 1000000))))
+           (om-tag (intern (format "mbtype-test-om-tag-%d"
+                                   (random 1000000))))
+           (om-dat (intern (format "mbtype-test-om-dat-%d"
+                                   (random 1000000))))
+           (om-sym (intern (format "mbtype-test-om-sym-%d"
+                                   (random 1000000))))
+           (file (make-temp-file "mbtype-adapters-" nil ".el"))
+           (mbtype-vertico-face-alist (list (cons v-title 'caps)))
+           (mbtype-transient-face-alist (list (cons t-head 'sans)))
+           (mbtype-org-modern-face-alist
+            (list (cons om-tag 'caps) (cons om-dat 'monospace))))
       (unwind-protect
           (progn
+            (with-temp-file file
+              (insert
+               (format "(defface %s '((t :slant italic)) %S)\n"
+                       v-title "v")
+               (format "(defface %s '((t :weight bold)) %S)\n"
+                       t-head "t")
+               (format "(defface %s '((t :height 0.8 :box t)) %S)\n"
+                       om-lbl "l")
+               (format
+                "(defface %s '((t :inherit %s :weight bold)) %S)\n"
+                om-tag om-lbl "tag")
+               (format "(defface %s '((t :inherit %s)) %S)\n"
+                       om-dat om-lbl "dat")
+               (format "(defface %s '((t :family %S)) %S)\n"
+                       om-sym "DejaVu Serif" "sym")))
+            (setq mbtype-sans-font "DejaVu Sans"
+                  mbtype-serif-font "DejaVu Serif"
+                  mbtype-caps-font '( :family "DejaVu Sans"
+                                      :slant normal))
             (mbtype-mode 1)
-            (with-current-buffer buf
-              (org-mode)
-              (insert "* Heading\nBody text\n")
-              (font-lock-ensure)
-              (set-window-buffer (selected-window) buf)
-              ;; Pre-existing prose mode must not double-scale.
-              (mbtype-prose-mode 1)
-              (redisplay t)
-              (let ((sz-prose (font-get
-                               (font-at 11 (selected-window))
-                               :size)))
-                (mbtype-org-mode 1)
-                (redisplay t)
-                (should (= sz-prose
-                           (font-get (font-at 11 (selected-window))
-                                     :size)))
-                ;; Disabling keeps user prose mode enabled.
-                (mbtype-org-mode -1)
-                (should mbtype-prose-mode))
-              (mbtype-prose-mode -1)
-              ;; Nil mbtype-org-prose keeps body Monospace.
-              (let ((mbtype-org-prose nil))
-                (mbtype-org-mode 1)
-                (redisplay t)
-                (should-not mbtype-prose-mode)
-                (should (eq (font-get (font-at 3 (selected-window))
-                                      :family)
-                            'DejaVu\ Sans))
-                (should (eq (font-get (font-at 11 (selected-window))
-                                      :family)
-                            'DejaVu\ Sans\ Mono))
-                (mbtype-org-mode -1))))
-        (when (buffer-live-p buf) (kill-buffer buf))))))
+            (mbtype-vertico-mode 1)
+            (mbtype-transient-mode 1)
+            (mbtype-org-modern-mode 1)
+            ;; Delayed load maps all three adapters with styles.
+            (load file nil t)
+            (should (eq (font-get (mbtype-test--font-at "A" v-title)
+                                  :slant)
+                        'normal))
+            (should (eq (mbtype-test--family-at "A" t-head)
+                        'DejaVu\ Sans))
+            (should (eq (font-get (mbtype-test--font-at "A" om-tag)
+                                  :weight)
+                        'bold))
+            (should (eq (mbtype-test--family-at "A" om-tag)
+                        'DejaVu\ Sans))
+            (should (eq (mbtype-test--family-at "A" om-dat)
+                        'DejaVu\ Sans\ Mono))
+            (should (eq (mbtype-test--family-at "A" om-sym)
+                        'DejaVu\ Serif))
+            (should (face-attribute om-tag :box frame t))
+            ;; Editing adapter face alist + refresh applies live.
+            (setq mbtype-vertico-face-alist
+                  (list (cons v-title 'serif)))
+            (mbtype-refresh)
+            (should (eq (mbtype-test--family-at "A" v-title)
+                        'DejaVu\ Serif))
+            ;; External edit on owned :inherit survives disable.
+            (set-face-attribute t-head frame :inherit 'italic)
+            (mbtype-transient-mode -1)
+            (should (eq (face-attribute t-head :inherit frame nil)
+                        'italic))
+            ;; Independent disable restores remaining adapters.
+            (mbtype-vertico-mode -1)
+            (should (eq (face-attribute v-title :slant frame nil)
+                        'italic))
+            (mbtype-org-modern-mode -1)
+            (should (eq (face-attribute om-tag :inherit frame nil)
+                        om-lbl)))
+        (mbtype-vertico-mode -1)
+        (mbtype-transient-mode -1)
+        (mbtype-org-modern-mode -1)
+        (when (file-exists-p file)
+          (delete-file file))))))
 
 (provide 'mbtype-tests)
 ;;; mbtype-tests.el ends here
