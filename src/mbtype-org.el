@@ -83,32 +83,12 @@ Org headings, quotes, code, tables, and tags."
   "Alist mapping Org face symbols to MBType categories.
 Each entry is (FACE . CATEGORY), where CATEGORY is `monospace',
 `sans', `serif', or `caps'.  Set to nil to skip Org face remappings."
-  :type '(alist :key-type (symbol :tag "Face")
-                :value-type (choice (const :tag "Monospace" monospace)
-                                    (const :tag "Sans" sans)
-                                    (const :tag "Serif" serif)
-                                    (const :tag "Caps" caps)))
+  :type mbtype--face-alist-type
   :group 'mbtype-org)
-
-(defvar mbtype-org--categories '(monospace sans serif caps)
-  "Supported MBType category symbols for Org face remapping.")
-
-(defvar mbtype-org--scaled-faces
-  '(org-code org-verbatim org-block org-table org-formula)
-  "Org monospace faces kept proportional to prose text height.")
 
 (defvar mbtype-org--mono-context-faces
   '(org-table org-block org-code org-verbatim)
   "Org faces whose emphasized text must remain Monospace.")
-
-(defvar mbtype-org--bold-weights
-  '(semi-bold semibold demi-bold demibold bold
-              extra-bold extrabold ultra-bold ultrabold black heavy)
-  "Face weights treated as bold when matching Org face styles.")
-
-(defvar mbtype-org--italic-slants
-  '(italic oblique reverse-italic reverse-oblique)
-  "Face slants treated as italic when matching Org face styles.")
 
 (defvar mbtype-org--emphasis-keywords
   '((mbtype-org--fontify-emphasis))
@@ -120,59 +100,26 @@ Each entry is (FACE . CATEGORY), where CATEGORY is `monospace',
 (defvar-local mbtype-org--enabled-prose nil
   "Non-nil if `mbtype-org-mode' enabled `mbtype-prose-mode'.")
 
+(defvar-local mbtype-org--applied-prose 'unset
+  "Last boolean value of `mbtype-org-prose' applied in this buffer.")
+
 (defvar-local mbtype-org--keywords-installed nil
   "Non-nil while `mbtype-org-mode' owns emphasis font-lock keywords.")
 
 (defvar mbtype-org-mode)
 
-(defun mbtype-org--validate-options ()
-  "Check Org typography options before changing buffer state."
-  (unless (and (proper-list-p mbtype-org-face-alist)
-               (cl-every (lambda (entry)
-                           (and (consp entry)
-                                (symbolp (car entry))
-                                (not (booleanp (car entry)))
-                                (memq (cdr entry)
-                                      mbtype-org--categories)))
-                         mbtype-org-face-alist))
-    (user-error "Invalid Org face category mapping")))
-
-(defun mbtype-org--face-style (face frame)
-  "Return the MBType style symbol matching FACE on FRAME."
-  (if (not (facep face))
-      'regular
-    (let* ((weight (face-attribute face :weight frame t))
-           (slant (face-attribute face :slant frame t))
-           (bold (memq weight mbtype-org--bold-weights))
-           (italic (memq slant mbtype-org--italic-slants)))
-      (cond
-       ((and bold italic) 'bold-italic)
-       (bold 'bold)
-       (italic 'italic)
-       (t 'regular)))))
-
-(defun mbtype-org--flatten-face (face)
-  "Return a flat list of face symbols referenced by FACE."
-  (cond
-   ((null face) nil)
-   ((symbolp face) (list face))
-   ((and (consp face) (keywordp (car face))) nil)
-   ((listp face)
-    (apply #'append (mapcar #'mbtype-org--flatten-face face)))))
-
 (defun mbtype-org--mono-emphasis-style (faces frame)
   "Return emphasis style needed for FACES in a monospace context.
 Check both explicit emphasis faces and inherited weight or slant
 from syntax-highlight faces on FRAME."
-  (let ((bold nil)
-        (italic nil))
+  (let (bold italic)
     (dolist (face faces)
       (unless (memq face mbtype-org--mono-context-faces)
         (let ((style (cond
                       ((eq face 'bold-italic) 'bold-italic)
                       ((eq face 'bold) 'bold)
                       ((eq face 'italic) 'italic)
-                      (t (mbtype-org--face-style face frame)))))
+                      (t (mbtype-face-style face frame)))))
           (when (memq style '(bold bold-italic))
             (setq bold t))
           (when (memq style '(italic bold-italic))
@@ -182,39 +129,85 @@ from syntax-highlight faces on FRAME."
      (italic 'italic)
      (bold 'bold))))
 
+(defun mbtype-org--merge-styles (a b)
+  "Combine MBType emphasis styles A and B."
+  (let ((bold (or (memq a '(bold bold-italic))
+                  (memq b '(bold bold-italic))))
+        (italic (or (memq a '(italic bold-italic))
+                    (memq b '(italic bold-italic)))))
+    (cond
+     ((and bold italic) 'bold-italic)
+     (italic 'italic)
+     (bold 'bold)
+     (t 'regular))))
+
+(defun mbtype-org--explicit-emphasis-style (faces)
+  "Return explicit emphasis style from `bold'/`italic' in FACES."
+  (let ((bold (or (memq 'bold faces) (memq 'bold-italic faces)))
+        (italic (or (memq 'italic faces) (memq 'bold-italic faces))))
+    (cond
+     ((and bold italic) 'bold-italic)
+     (italic 'italic)
+     (bold 'bold))))
+
 (defun mbtype-org--fontify-emphasis (limit)
-  "Adjust emphasized faces in Org tables, blocks, and prose to LIMIT.
-Keep emphasized text inside Org tables and blocks on Monospace
-category faces, including syntax faces that inherit `bold' or
-`italic', and promote nested bold-italic prose to Serif bold-italic."
+  "Adjust emphasized faces in Org tables, blocks, headings, and prose.
+Fontify up to LIMIT: keep emphasized text inside monospace Org tables
+and blocks on Monospace (including syntax faces that inherit weight or
+slant), keep emphasized text inside mapped Org elements on their
+configured category while preserving the enclosing face's style, and
+promote nested bold-italic text to the active body category."
   (let ((pos (point))
-        (frame (selected-frame)))
+        (frame (selected-frame))
+        (prose (bound-and-true-p mbtype-prose-mode)))
     (while (< pos limit)
       (let* ((next (or (next-single-property-change pos 'face nil
                                                     limit)
                        limit))
              (face (get-text-property pos 'face))
-             (flat (and face (mbtype-org--flatten-face face))))
+             (flat (and face (mbtype--flatten-faces face))))
         (when flat
           (let* ((mono (cl-some
                         (lambda (item)
-                          (memq item mbtype-org--mono-context-faces))
+                          (and (memq item
+                                     mbtype-org--mono-context-faces)
+                               (eq (alist-get item
+                                              mbtype-org-face-alist)
+                                   'monospace)))
                         flat))
                  (mono-style (and mono
                                   (mbtype-org--mono-emphasis-style
                                    flat frame)))
-                 (bold (or (memq 'bold flat)
-                           (memq 'bold-italic flat)))
-                 (italic (or (memq 'italic flat)
-                             (memq 'bold-italic flat)))
+                 (other-entry
+                  (and (not mono)
+                       (cl-some
+                        (lambda (item)
+                          (assq item mbtype-org-face-alist))
+                        flat)))
+                 (other-cat (cdr other-entry))
+                 (explicit
+                  (and other-entry
+                       (mbtype-org--explicit-emphasis-style flat)))
+                 (other-style
+                  (and explicit
+                       (mbtype-org--merge-styles
+                        (mbtype-face-style (car other-entry) frame)
+                        explicit)))
+                 (nested-bi
+                  (and (memq 'bold flat) (memq 'italic flat)
+                       (not (memq 'bold-italic flat))))
                  (target
                   (cond
                    (mono-style
                     (mbtype-category-face 'monospace mono-style))
-                   ((and (not mono) bold italic
-                         (bound-and-true-p mbtype-prose-mode)
-                         (not (memq 'bold-italic flat)))
-                    (mbtype-category-face 'serif 'bold-italic)))))
+                   ((and other-style
+                         (or (not (and prose (eq other-cat 'serif)))
+                             (not (eq other-style explicit))
+                             nested-bi))
+                    (mbtype-category-face other-cat other-style))
+                   ((and (not mono) (not other-entry) nested-bi)
+                    (mbtype-category-face
+                     (if prose 'serif 'monospace) 'bold-italic)))))
             (when (and target (not (memq target flat)))
               (font-lock-prepend-text-property pos next 'face
                                                target))))
@@ -223,8 +216,7 @@ category faces, including syntax faces that inherit `bold' or
 
 (defun mbtype-org--remove-cookies ()
   "Remove face-remapping cookies owned by `mbtype-org-mode'."
-  (dolist (cookie mbtype-org--cookies)
-    (face-remap-remove-relative cookie))
+  (mapc #'face-remap-remove-relative mbtype-org--cookies)
   (setq mbtype-org--cookies nil))
 
 (defun mbtype-org--remove-keywords ()
@@ -250,40 +242,35 @@ category faces, including syntax faces that inherit `bold' or
      (buffer-local-value 'mbtype-org-mode buffer))
    (buffer-list)))
 
+(defun mbtype-org--on-prose-change ()
+  "Re-fontify Org emphasis when `mbtype-prose-mode' changes."
+  (unless (bound-and-true-p mbtype-prose-mode)
+    (setq mbtype-org--enabled-prose nil))
+  (when (bound-and-true-p font-lock-mode)
+    (font-lock-flush)))
+
 (defun mbtype-org--sync-prose ()
   "Reconcile `mbtype-prose-mode' with `mbtype-org-prose' in buffer."
-  (cond
-   ((and mbtype-org-prose
-         (not (bound-and-true-p mbtype-prose-mode)))
-    (mbtype-prose-mode 1)
-    (setq mbtype-org--enabled-prose t))
-   ((and (not mbtype-org-prose) mbtype-org--enabled-prose)
-    (setq mbtype-org--enabled-prose nil)
-    (when (bound-and-true-p mbtype-prose-mode)
-      (mbtype-prose-mode -1)))))
+  (let ((desired (not (null mbtype-org-prose))))
+    (unless (eq desired mbtype-org--applied-prose)
+      (setq mbtype-org--applied-prose desired)
+      (cond
+       ((and desired (not (bound-and-true-p mbtype-prose-mode)))
+        (mbtype-prose-mode 1)
+        (setq mbtype-org--enabled-prose t))
+       ((and (not desired) mbtype-org--enabled-prose)
+        (setq mbtype-org--enabled-prose nil)
+        (when (bound-and-true-p mbtype-prose-mode)
+          (mbtype-prose-mode -1)))))))
 
 (defun mbtype-org--apply-buffer ()
   "Apply Org face remappings and emphasis rules in current buffer."
-  (mbtype-org--validate-options)
-  (mbtype-org--sync-prose)
+  (unless (mbtype--valid-face-alist-p mbtype-org-face-alist)
+    (user-error "Invalid Org face category mapping"))
   (mbtype-org--remove-cookies)
-  (let ((frame (selected-frame))
-        (seen nil)
-        (cookies nil))
-    (dolist (entry mbtype-org-face-alist)
-      (let ((face (car entry))
-            (category (cdr entry)))
-        (unless (memq face seen)
-          (push face seen)
-          (let* ((style (mbtype-org--face-style face frame))
-                 (own-face (mbtype-category-face category style)))
-            (push (if (and (eq category 'monospace)
-                           (memq face mbtype-org--scaled-faces))
-                      (face-remap-add-relative face own-face
-                                               '(:height 1.0))
-                    (face-remap-add-relative face own-face))
-                  cookies)))))
-    (setq mbtype-org--cookies (nreverse cookies)))
+  (setq mbtype-org--cookies
+        (mbtype-remap-faces mbtype-org-face-alist))
+  (mbtype-org--sync-prose)
   (mbtype-org--install-keywords))
 
 (defun mbtype-org--refresh-buffers ()
@@ -294,10 +281,15 @@ category faces, including syntax faces that inherit `bold' or
                      #'mbtype-org--refresh-buffers)
       (dolist (buffer buffers)
         (with-current-buffer buffer
-          (mbtype-org--apply-buffer))))))
+          (mbtype-org--apply-buffer)
+          (when (bound-and-true-p font-lock-mode)
+            (font-lock-flush)))))))
 
 (defun mbtype-org--disable ()
   "Disable `mbtype-org-mode' cleanly in the current buffer."
+  (remove-hook 'mbtype-prose-mode-hook
+               #'mbtype-org--on-prose-change t)
+  (setq mbtype-org--applied-prose 'unset)
   (mbtype-org--remove-keywords)
   (mbtype-org--remove-cookies)
   (when mbtype-org--enabled-prose
@@ -321,6 +313,8 @@ and blocks on Monospace.  Disabling restores only this buffer."
     (condition-case error
         (progn
           (mbtype-org--apply-buffer)
+          (add-hook 'mbtype-prose-mode-hook
+                    #'mbtype-org--on-prose-change nil t)
           (add-hook 'mbtype-after-refresh-hook
                     #'mbtype-org--refresh-buffers))
       ((error quit)
