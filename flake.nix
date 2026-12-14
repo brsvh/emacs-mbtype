@@ -84,8 +84,8 @@
                     version = "0.1.0";
                   };
 
-                scope = finalAttrs: _: {
-                  mbtype = finalAttrs.callPackage emacs-mbtype { };
+                scope = final: _: {
+                  mbtype = final.callPackage emacs-mbtype { };
                 };
               in
               {
@@ -150,8 +150,6 @@
 
             apps = {
               default = {
-                type = "app";
-
                 program = getExe (
                   pkgs.writeShellScriptBin "emacs-mbtype" ''
                     # Make the packaged libraries available with -Q.
@@ -160,6 +158,8 @@
                       "$@"
                   ''
                 );
+
+                type = "app";
               };
             };
 

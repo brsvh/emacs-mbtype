@@ -5,6 +5,7 @@
 }:
 let
   inherit (lib)
+    getExe
     makeBinPath
     ;
 
@@ -24,7 +25,7 @@ writeShellScriptBin "treefmt" ''
 
   export PATH=${makeBinPath (packages ++ [ git ])}
 
-  exec ${treefmt}/bin/treefmt \
+  exec ${getExe treefmt} \
     --config-file=${file} \
     --no-cache \
     --tree-root-file=flake.nix \

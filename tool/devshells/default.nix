@@ -27,9 +27,9 @@ let
     toml
     ;
 
-  formatters = with pkgs; [
+  formatters = [
     elfmt
-    nixfmt
+    pkgs.nixfmt
   ];
 in
 {
