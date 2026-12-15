@@ -56,7 +56,9 @@
 (require 'mbtype-transient)
 (require 'mbtype-doom-modeline)
 (require 'mbtype-spacious-padding)
+(require 'mbtype-org-agenda)
 (require 'mbtype-org-modern)
+(require 'mbtype-org-super-agenda)
 
 (defvar mbtype-test--after-load (mbtype-test--global-snapshot))
 
@@ -182,13 +184,17 @@
           (mbtype-transient-mode 1)
           (mbtype-doom-modeline-mode 1)
           (mbtype-spacious-padding-mode 1)
+          (mbtype-org-agenda-mode 1)
           (mbtype-org-modern-mode 1)
+          (mbtype-org-super-agenda-mode 1)
           (mbtype-modus-mode -1)
           (mbtype-vertico-mode -1)
           (mbtype-transient-mode -1)
           (mbtype-doom-modeline-mode -1)
           (mbtype-spacious-padding-mode -1)
+          (mbtype-org-agenda-mode -1)
           (mbtype-org-modern-mode -1)
+          (mbtype-org-super-agenda-mode -1)
           (should (equal before (mbtype-test--global-snapshot)))
           (should-not mbtype-after-refresh-hook)
           (should-not mbtype-mode-hook)
@@ -200,7 +206,9 @@
       (mbtype-transient-mode -1)
       (mbtype-doom-modeline-mode -1)
       (mbtype-spacious-padding-mode -1)
-      (mbtype-org-modern-mode -1))))
+      (mbtype-org-agenda-mode -1)
+      (mbtype-org-modern-mode -1)
+      (mbtype-org-super-agenda-mode -1))))
 
 (ert-deftest mbtype-terminal-enable-is-safe ()
   (skip-unless (not (display-graphic-p)))
@@ -1220,11 +1228,18 @@
                                    (random 1000000))))
            (om-sym (intern (format "mbtype-test-om-sym-%d"
                                    (random 1000000))))
+           (oa-str (intern (format "mbtype-test-oa-str-%d"
+                                   (random 1000000))))
+           (osa-hdr (intern (format "mbtype-test-osa-hdr-%d"
+                                    (random 1000000))))
            (file (make-temp-file "mbtype-adapters-" nil ".el"))
            (mbtype-vertico-face-alist (list (cons v-title 'caps)))
            (mbtype-transient-face-alist (list (cons t-head 'sans)))
+           (mbtype-org-agenda-face-alist (list (cons oa-str 'sans)))
            (mbtype-org-modern-face-alist
-            (list (cons om-tag 'caps) (cons om-dat 'monospace))))
+            (list (cons om-tag 'caps) (cons om-dat 'monospace)))
+           (mbtype-org-super-agenda-face-alist
+            (list (cons osa-hdr 'caps))))
       (unwind-protect
           (progn
             (with-temp-file file
@@ -1241,7 +1256,13 @@
                (format "(defface %s '((t :inherit %s)) %S)\n"
                        om-dat om-lbl "dat")
                (format "(defface %s '((t :family %S)) %S)\n"
-                       om-sym "DejaVu Serif" "sym")))
+                       om-sym "DejaVu Serif" "sym")
+               (format
+                "(defface %s '((t :weight bold :underline t)) %S)\n"
+                oa-str "oa")
+               (format
+                "(defface %s '((t :inherit %s :slant italic)) %S)\n"
+                osa-hdr oa-str "osa")))
             (setq mbtype-sans-font "DejaVu Sans"
                   mbtype-serif-font "DejaVu Serif"
                   mbtype-caps-font '( :family "DejaVu Sans"
@@ -1249,14 +1270,28 @@
             (mbtype-mode 1)
             (mbtype-vertico-mode 1)
             (mbtype-transient-mode 1)
+            (mbtype-org-agenda-mode 1)
             (mbtype-org-modern-mode 1)
-            ;; Delayed load maps all three adapters with styles.
+            (mbtype-org-super-agenda-mode 1)
+            ;; Delayed load maps all adapters with styles.
             (load file nil t)
             (should (eq (font-get (mbtype-test--font-at "A" v-title)
                                   :slant)
                         'normal))
             (should (eq (mbtype-test--family-at "A" t-head)
                         'DejaVu\ Sans))
+            (should (eq (mbtype-test--family-at "A" oa-str)
+                        'DejaVu\ Sans))
+            (should (eq (car (face-attribute osa-hdr :inherit
+                                             frame nil))
+                        (mbtype-category-face 'caps 'bold-italic)))
+            (should (eq (font-get (mbtype-test--font-at "A" osa-hdr)
+                                  :slant)
+                        'normal))
+            (should (eq (font-get (mbtype-test--font-at "A" osa-hdr)
+                                  :weight)
+                        'bold))
+            (should (face-attribute osa-hdr :underline frame t))
             (should (eq (font-get (mbtype-test--font-at "A" om-tag)
                                   :weight)
                         'bold))
@@ -1282,12 +1317,25 @@
             (mbtype-vertico-mode -1)
             (should (eq (face-attribute v-title :slant frame nil)
                         'italic))
+            (mbtype-org-agenda-mode -1)
+            (should (eq (face-attribute oa-str :inherit frame nil)
+                        'unspecified))
+            (should (eq (font-get (mbtype-test--font-at "A" osa-hdr)
+                                  :slant)
+                        'normal))
+            (mbtype-org-super-agenda-mode -1)
+            (should (eq (face-attribute osa-hdr :inherit frame nil)
+                        oa-str))
+            (should (eq (face-attribute osa-hdr :slant frame nil)
+                        'italic))
             (mbtype-org-modern-mode -1)
             (should (eq (face-attribute om-tag :inherit frame nil)
                         om-lbl)))
         (mbtype-vertico-mode -1)
         (mbtype-transient-mode -1)
+        (mbtype-org-agenda-mode -1)
         (mbtype-org-modern-mode -1)
+        (mbtype-org-super-agenda-mode -1)
         (when (file-exists-p file)
           (delete-file file))))))
 
