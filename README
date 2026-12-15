@@ -124,10 +124,16 @@ package.
   ~spacious-padding-set-faces~ and
   ~spacious-padding-unset-invisible-dividers~ so padding boxes and
   typography coexist.
+- ~mbtype-org-agenda-mode~ (in ~mbtype-org-agenda~) :: Global minor
+  mode that maps ~org-agenda~ block and date headings to Sans while
+  leaving tabular entries and time-grid rows on Monospace.
 - ~mbtype-org-modern-mode~ (in ~mbtype-org-modern~) :: Global minor
   mode that maps ~org-modern~ badges and block labels to Caps and
   Monospace while preserving ~org-modern-label~ and
   ~org-modern-symbol~.
+- ~mbtype-org-super-agenda-mode~ (in ~mbtype-org-super-agenda~) ::
+  Global minor mode that maps ~org-super-agenda-header~ to Caps while
+  leaving agenda entries on Monospace.
 
 ** Functions
 
@@ -263,9 +269,18 @@ option to ~nil~ also disables its fallback list for that category.
   ~'((vertico-group-title . caps))~.
 - ~mbtype-transient-face-alist~ (in ~mbtype-transient~) :: Default
   ~'((transient-heading . sans))~.
+- ~mbtype-org-agenda-face-alist~ (in ~mbtype-org-agenda~) :: Default
+  maps ~org-agenda-structure*~ and ~org-agenda-date*~ headings to
+  ~sans~.
 - ~mbtype-org-modern-face-alist~ (in ~mbtype-org-modern~) :: Default
   maps tags and tasks to ~caps~, and dates/times, progress bars, and
-  block names to ~monospace~.
+  block names to ~monospace~.  Custom entries in ~org-modern-todo-faces~
+  or ~org-modern-priority-faces~ should inherit ~org-modern-todo~ (or
+  ~org-modern-done~) / ~org-modern-priority~ (with ~:inverse-video nil~
+  when overriding colors) because ~org-modern~ otherwise falls back only
+  to ~org-modern-label~.
+- ~mbtype-org-super-agenda-face-alist~ (in ~mbtype-org-super-agenda~) ::
+  Default ~'((org-super-agenda-header . caps))~.
 - ~mbtype-after-refresh-hook~ :: Default ~nil~.  Hook run after
   ~mbtype-refresh~ and theme rebasing so extensions such as
   ~mbtype-org~ can synchronize buffer-local state.

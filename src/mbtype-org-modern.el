@@ -27,6 +27,13 @@
 ;; categories while preserving box decoration, relative label heights,
 ;; and `org-modern-symbol' glyphs.  Safe when `org-modern' is absent
 ;; or loaded later.
+;;
+;; Note that `org-modern-todo-faces' and `org-modern-priority-faces'
+;; replace `org-modern-todo' and `org-modern-priority' with
+;; `org-modern-label' instead of inheriting them.  Custom entries that
+;; should keep MBType Caps typography must explicitly inherit
+;; `org-modern-todo' (or `org-modern-done') / `org-modern-priority'
+;; (and set `:inverse-video nil' when specifying explicit colors).
 
 ;;; Code:
 
