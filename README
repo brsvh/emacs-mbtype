@@ -130,7 +130,9 @@ package.
 - ~mbtype-org-modern-mode~ (in ~mbtype-org-modern~) :: Global minor
   mode that maps ~org-modern~ badges and block labels to Caps and
   Monospace while preserving ~org-modern-label~ and
-  ~org-modern-symbol~.
+  ~org-modern-symbol~.  Also vertically centers Org heading badges and
+  preserves badge colors under ~hl-line~; see
+  [[*Special behavior][Special behavior]].
 - ~mbtype-org-super-agenda-mode~ (in ~mbtype-org-super-agenda~) ::
   Global minor mode that maps ~org-super-agenda-header~ to Caps while
   leaving agenda entries on Monospace.
@@ -274,11 +276,9 @@ option to ~nil~ also disables its fallback list for that category.
   ~sans~.
 - ~mbtype-org-modern-face-alist~ (in ~mbtype-org-modern~) :: Default
   maps tags and tasks to ~caps~, and dates/times, progress bars, and
-  block names to ~monospace~.  Custom entries in ~org-modern-todo-faces~
-  or ~org-modern-priority-faces~ should inherit ~org-modern-todo~ (or
-  ~org-modern-done~) / ~org-modern-priority~ (with ~:inverse-video nil~
-  when overriding colors) because ~org-modern~ otherwise falls back only
-  to ~org-modern-label~.
+  block names to ~monospace~.  See
+  [[*Special behavior][Special behavior]] for custom
+  ~org-modern-todo-faces~ and ~org-modern-priority-faces~ inheritance.
 - ~mbtype-org-super-agenda-face-alist~ (in ~mbtype-org-super-agenda~) ::
   Default ~'((org-super-agenda-header . caps))~.
 - ~mbtype-after-refresh-hook~ :: Default ~nil~.  Hook run after
@@ -286,6 +286,55 @@ option to ~nil~ also disables its fallback list for that category.
   ~mbtype-org~ can synchronize buffer-local state.
 - ~mbtype-frame-predicate~ :: Default ~#'identity~.  Predicate deciding
   which graphical frames MBType manages.
+
+** Special behavior
+
+Beyond font family and fontset mappings, ~mbtype-org-modern-mode~ adds
+two targeted display adjustments for upstream ~org-modern~ and imposes
+one inheritance requirement for custom badge faces:
+
+- Org heading badge vertical centering :: In ~org-mode~ buffers with
+  ~org-modern-mode~ enabled, ~org-modern~ badges on headings use
+  ~org-modern-label~ (~:height 0.8~) on the baseline while Emacs fills
+  the badge background and inset ~:box~ across the full height of taller
+  ~org-level-1~--~org-level-8~ rows.  ~mbtype-org-modern-mode~ installs
+  a buffer-local font-lock pass that computes a ~(raise FACTOR)~ display
+  adjustment from the realized heading and badge font metrics so
+  keyword, priority, and tag badges sit optically centered inside their
+  boxes.  Disabling ~mbtype-org-modern-mode~ removes the pass and
+  re-fontifies affected buffers.
+- Preserving ~org-modern~ badges under ~hl-line~ :: In buffers rendered
+  by ~org-modern-mode~ or ~org-modern-agenda~ with ~hl-line-mode~ or
+  ~global-hl-line-mode~ active, the ~hl-line~ overlay overrides badge
+  text-property backgrounds while ~org-modern-label~ keeps a ~:box~
+  colored with ~default~'s background.  ~mbtype-org-modern-mode~ hooks
+  ~pre-redisplay-functions~ to maintain lightweight overlays just above
+  the active ~hl-line~ overlay on badge spans of the highlighted row,
+  restoring each badge's own background (falling back to ~default~'s
+  background for ~:inverse-video t~ badges) and blending the ~:box~
+  border into ~hl-line~'s background.  Overlays follow cursor movement,
+  font-lock updates, and theme changes, and are removed when ~hl-line~,
+  the major mode, or ~mbtype-org-modern-mode~ changes.
+- Custom ~org-modern-todo-faces~ and ~org-modern-priority-faces~ ::
+  Upstream ~org-modern~ wraps custom entries in
+  ~(FACE org-modern-label)~, bypassing ~org-modern-todo~,
+  ~org-modern-done~, and ~org-modern-priority~.  Inheriting those
+  ~org-modern-*~ faces inside a custom entry applies
+  ~org-modern-label~'s relative ~:height~ twice (~0.8 * 0.8~).  To keep
+  MBType Caps typography at the standard badge size without
+  ~:inverse-video nil~, inherit ~mbtype-caps-bold-face~ (for bold task
+  or priority badges) or ~mbtype-caps-face~ (for regular badges):
+
+  #+begin_src emacs-lisp
+  (setopt org-modern-todo-faces
+          '(("NEXT" :inherit mbtype-caps-bold-face
+             :background "#ccdfff" :foreground "#3548cf")
+            ("DONE" :inherit mbtype-caps-face
+             :background "#b3fabf" :foreground "#316500"))
+          org-modern-priority-faces
+          '((?B :inherit mbtype-caps-bold-face
+             :background "#ffddff" :foreground "#8f0075")))
+  #+end_src
 
 ** License
 
