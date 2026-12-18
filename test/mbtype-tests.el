@@ -37,6 +37,10 @@
         (copy-sequence after-load-functions)
         (copy-sequence after-make-frame-functions)
         (copy-sequence delete-frame-functions)
+        (copy-sequence pre-redisplay-functions)
+        (copy-sequence change-major-mode-hook)
+        (and (boundp 'org-modern-mode-hook)
+             (copy-sequence (symbol-value 'org-modern-mode-hook)))
         (mbtype-test--advice-list 'enable-theme)
         (mbtype-test--advice-list 'disable-theme)
         (mbtype-test--advice-list 'face-remap-add-relative)
@@ -1338,6 +1342,204 @@
         (mbtype-org-super-agenda-mode -1)
         (when (file-exists-p file)
           (delete-file file))))))
+
+(defvar hl-line-overlay)
+(defvar org-modern-mode)
+(declare-function hl-line-highlight "hl-line" ())
+
+(ert-deftest mbtype-org-modern-heading-align-and-hl-line ()
+  (mbtype-test--with-frame
+    (require 'org)
+    (require 'hl-line)
+    (skip-unless (list-fonts (font-spec :family "DejaVu Sans")
+                             frame 1))
+    (let* ((buf (generate-new-buffer "*mbtype-om-special*"))
+           (old-l1 (face-attribute 'org-level-1 :height frame nil))
+           (old-hl (face-attribute 'hl-line :background frame nil))
+           (old-def (face-attribute 'default :background frame nil))
+           (created-lbl (not (facep 'org-modern-label)))
+           (created-tag (not (facep 'org-modern-tag)))
+           (created-todo (not (facep 'org-modern-todo))))
+      (unless (facep 'org-modern-label)
+        (make-face 'org-modern-label))
+      (unless (facep 'org-modern-tag)
+        (make-face 'org-modern-tag))
+      (unless (facep 'org-modern-todo)
+        (make-face 'org-modern-todo))
+      (let ((old-lbl-ht (face-attribute 'org-modern-label
+                                        :height frame nil))
+            (old-lbl-box (face-attribute 'org-modern-label
+                                         :box frame nil))
+            (old-tag-bg (face-attribute 'org-modern-tag
+                                        :background frame nil))
+            (old-tag-inh (face-attribute 'org-modern-tag
+                                         :inherit frame nil))
+            (old-todo-inv (face-attribute 'org-modern-todo
+                                          :inverse-video frame nil))
+            (old-todo-inh (face-attribute 'org-modern-todo
+                                          :inherit frame nil))
+            (mock-om
+             (lambda (limit)
+               (when (re-search-forward "^\\* NEXT " limit t)
+                 (put-text-property
+                  3 4 'display #(" N" 1 2 (cursor t)))
+                 (put-text-property
+                  3 7 'face
+                  '(((:inherit mbtype-caps-bold-face
+                               :background "#ccdfff"))
+                    org-modern-label))
+                 (put-text-property 8 13 'face 'org-modern-todo)
+                 (put-text-property 14 19 'face 'org-modern-tag))
+               nil))
+            (badge-ov-at
+             (lambda (pos)
+               (cl-find-if
+                (lambda (ov)
+                  (and (not (eq ov hl-line-overlay))
+                       (overlay-get ov 'face)))
+                (overlays-at pos)))))
+        (unwind-protect
+            (progn
+              (set-face-attribute 'default frame
+                                  :background "#ffffff")
+              (set-face-attribute 'hl-line frame
+                                  :background "#dae5ec")
+              (set-face-attribute 'org-level-1 frame :height 1.3)
+              (set-face-attribute
+               'org-modern-label frame
+               :height 0.8
+               :box '(:color "#ffffff" :line-width (-1 . -2)))
+              (set-face-attribute 'org-modern-tag frame
+                                  :inherit 'org-modern-label
+                                  :background "#f4d098")
+              (set-face-attribute 'org-modern-todo frame
+                                  :inherit 'org-modern-label
+                                  :inverse-video t)
+              (setq mbtype-sans-font "DejaVu Sans"
+                    mbtype-caps-font "DejaVu Sans")
+              (mbtype-mode 1)
+              (mbtype-org-modern-mode 1)
+              (with-current-buffer buf
+                (org-mode)
+                (setq-local org-modern-mode t)
+                (setq-local font-lock-extra-managed-props
+                            (cons 'display
+                                  font-lock-extra-managed-props))
+                (insert "* NEXT Title :tag:\nPlain line\n")
+                (font-lock-add-keywords nil `((,mock-om)) 'append)
+                (run-hooks 'org-modern-mode-hook)
+                (font-lock-flush)
+                (font-lock-ensure)
+                ;; Heading badge alignment wraps display specs.
+                (let ((d0 (get-text-property 3 'display))
+                      (d1 (get-text-property 4 'display))
+                      (dt (get-text-property 14 'display)))
+                  (should (stringp d0))
+                  (should (equal d0 " N"))
+                  (should (eq (car-safe
+                               (get-text-property 0 'display d0))
+                              'raise))
+                  (should (get-text-property 1 'cursor d0))
+                  (should (eq (car-safe d1) 'raise))
+                  (should (eq (car-safe dt) 'raise)))
+                ;; hl-line overlays preserve badge bg and blend box.
+                (set-window-buffer (selected-window) buf)
+                (hl-line-mode 1)
+                (goto-char (point-min))
+                (hl-line-highlight)
+                ;; Cons-cell priority and dotted face specs work.
+                (overlay-put hl-line-overlay 'priority '(nil . 100))
+                (put-text-property
+                 19 20 'face '(foreground-color . "red"))
+                (run-hook-with-args
+                 'pre-redisplay-functions (selected-window))
+                (let* ((ov-next (funcall badge-ov-at 3))
+                       (ov-todo (funcall badge-ov-at 8))
+                       (ov-tag (funcall badge-ov-at 14))
+                       (fn-next (and ov-next
+                                     (overlay-get ov-next 'face)))
+                       (fn-todo (and ov-todo
+                                     (overlay-get ov-todo 'face)))
+                       (fn-tag (and ov-tag
+                                    (overlay-get ov-tag 'face))))
+                  (should (equal (overlay-get ov-next 'priority)
+                                 '(nil . 101)))
+                  (should (equal (plist-get fn-next :background)
+                                 "#ccdfff"))
+                  (should (equal (plist-get fn-todo :background)
+                                 "#ffffff"))
+                  (should (equal (plist-get fn-tag :background)
+                                 "#f4d098"))
+                  (should (equal (plist-get
+                                  (plist-get fn-next :box) :color)
+                                 "#dae5ec")))
+                ;; Property updates refresh cached badge overlays.
+                (put-text-property
+                 3 7 'face
+                 '((:background "#b3fabf") org-modern-label))
+                (run-hook-with-args
+                 'pre-redisplay-functions (selected-window))
+                (should (equal (plist-get
+                                (overlay-get
+                                 (funcall badge-ov-at 3) 'face)
+                                :background)
+                               "#b3fabf"))
+                ;; Moving to plain line clears prior badge overlays.
+                (forward-line 1)
+                (hl-line-highlight)
+                (run-hook-with-args
+                 'pre-redisplay-functions (selected-window))
+                (should-not
+                 (cl-some (lambda (ov)
+                            (and (not (eq ov hl-line-overlay))
+                                 (overlay-get ov 'face)))
+                          (overlays-in (point-min) (point-max))))
+                ;; Disabling restores display and cleans overlays.
+                (goto-char (point-min))
+                (hl-line-highlight)
+                (run-hook-with-args
+                 'pre-redisplay-functions (selected-window))
+                (should (funcall badge-ov-at 3))
+                (mbtype-org-modern-mode -1)
+                (font-lock-ensure)
+                (should-not (get-text-property 4 'display))
+                (should-not
+                 (get-text-property
+                  0 'display (get-text-property 3 'display)))
+                (should-not
+                 (cl-some (lambda (ov)
+                            (and (not (eq ov hl-line-overlay))
+                                 (overlay-get ov 'face)))
+                          (overlays-in (point-min) (point-max))))
+                ;; Major-mode change clears overlays cleanly.
+                (mbtype-org-modern-mode 1)
+                (run-hook-with-args
+                 'pre-redisplay-functions (selected-window))
+                (should (funcall badge-ov-at 3))
+                (run-hooks 'change-major-mode-hook)
+                (should-not
+                 (cl-some (lambda (ov)
+                            (and (not (eq ov hl-line-overlay))
+                                 (overlay-get ov 'face)))
+                          (overlays-in (point-min) (point-max))))))
+          (mbtype-org-modern-mode -1)
+          (when (buffer-live-p buf) (kill-buffer buf))
+          (when (frame-live-p frame)
+            (set-face-attribute 'org-level-1 frame :height old-l1)
+            (set-face-attribute 'hl-line frame :background old-hl)
+            (set-face-attribute 'default frame :background old-def)
+            (unless created-lbl
+              (set-face-attribute 'org-modern-label frame
+                                  :height old-lbl-ht
+                                  :box old-lbl-box))
+            (unless created-tag
+              (set-face-attribute 'org-modern-tag frame
+                                  :background old-tag-bg
+                                  :inherit old-tag-inh))
+            (unless created-todo
+              (set-face-attribute 'org-modern-todo frame
+                                  :inverse-video old-todo-inv
+                                  :inherit old-todo-inh))))))))
 
 (provide 'mbtype-tests)
 ;;; mbtype-tests.el ends here
