@@ -39,6 +39,8 @@
         (copy-sequence delete-frame-functions)
         (copy-sequence pre-redisplay-functions)
         (copy-sequence change-major-mode-hook)
+        (and (boundp 'org-agenda-finalize-hook)
+             (copy-sequence (symbol-value 'org-agenda-finalize-hook)))
         (and (boundp 'org-modern-mode-hook)
              (copy-sequence (symbol-value 'org-modern-mode-hook)))
         (mbtype-test--advice-list 'enable-theme)
@@ -1442,6 +1444,36 @@
                   (should (get-text-property 1 'cursor d0))
                   (should (eq (car-safe d1) 'raise))
                   (should (eq (car-safe dt) 'raise)))
+                ;; Agenda finalization strips leaked heading raises.
+                (let ((copied (buffer-substring 3 19)))
+                  (with-temp-buffer
+                    (insert (propertize
+                             " " 'display '(space :align-to 14))
+                            copied "\n" copied)
+                    (let ((line2 (+ 3 (length copied))))
+                      ;; Simulate org-modern-agenda running earlier.
+                      (put-text-property
+                       line2 (1+ line2) 'display
+                       #(" N" 1 2 (cursor t)))
+                      (setq buffer-read-only t)
+                      (run-hooks 'org-agenda-finalize-hook)
+                      (should (equal (get-text-property 1 'display)
+                                     '(space :align-to 14)))
+                      (should-not (get-text-property 2 'display))
+                      (should-not (get-text-property 3 'display))
+                      (should-not (get-text-property 13 'display))
+                      (should-not
+                       (get-text-property
+                        2 'mbtype-org-modern-raised))
+                      (should
+                       (equal-including-properties
+                        (get-text-property line2 'display)
+                        #(" N" 1 2 (cursor t))))
+                      (should-not
+                       (get-text-property (1+ line2) 'display))
+                      (should-not
+                       (get-text-property
+                        line2 'mbtype-org-modern-raised)))))
                 ;; hl-line overlays preserve badge bg and blend box.
                 (set-window-buffer (selected-window) buf)
                 (hl-line-mode 1)
@@ -1501,11 +1533,18 @@
                  'pre-redisplay-functions (selected-window))
                 (should (funcall badge-ov-at 3))
                 (mbtype-org-modern-mode -1)
-                (font-lock-ensure)
+                (should-not (get-text-property 3 'display))
                 (should-not (get-text-property 4 'display))
                 (should-not
-                 (get-text-property
-                  0 'display (get-text-property 3 'display)))
+                 (get-text-property 3 'mbtype-org-modern-raised))
+                (should-not
+                 (get-text-property 4 'mbtype-org-modern-raised))
+                (font-lock-ensure)
+                (should-not (get-text-property 4 'display))
+                (should
+                 (equal-including-properties
+                  (get-text-property 3 'display)
+                  #(" N" 1 2 (cursor t))))
                 (should-not
                  (cl-some (lambda (ov)
                             (and (not (eq ov hl-line-overlay))

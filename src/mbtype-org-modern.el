@@ -148,7 +148,9 @@ nil when no vertical adjustment is needed."
   "Apply `(raise RAISE)' to `display' properties in BEG..END.
 For string replacement `display' values (such as `org-modern' badge
 padding strings), attach `(raise RAISE)' as a text property on a copy
-of the string while preserving existing properties like `cursor'."
+of the string while preserving existing properties like `cursor'.
+Mark modified spans with `mbtype-org-modern-raised' so agenda
+finalization can strip leaked `display' properties."
   (let ((pos beg)
         (spec (list 'raise raise)))
     (while (< pos end)
@@ -157,13 +159,52 @@ of the string while preserving existing properties like `cursor'."
              (disp (get-text-property pos 'display)))
         (cond
          ((null disp)
-          (put-text-property pos next 'display spec))
-         ((stringp disp)
+          (add-text-properties
+           pos next (list 'display spec
+                          'mbtype-org-modern-raised t)))
+         ((and (stringp disp) (> (length disp) 0))
           (let ((copy (copy-sequence disp)))
             (add-text-properties
              0 (length copy) (list 'display spec) copy)
-            (put-text-property pos next 'display copy))))
+            (add-text-properties
+             pos next (list 'display copy
+                            'mbtype-org-modern-raised t)))))
         (setq pos next)))))
+
+(defun mbtype-org-modern--raised-display-p (disp)
+  "Return non-nil if DISP is a `display' value raised by MBType."
+  (or (and (consp disp) (eq (car disp) 'raise))
+      (and (stringp disp)
+           (> (length disp) 0)
+           (eq (car-safe (get-text-property 0 'display disp))
+               'raise))))
+
+(defun mbtype-org-modern--strip-raised-display ()
+  "Strip MBType badge `display' properties in accessible text."
+  (let ((pos (point-min))
+        (limit (point-max)))
+    (with-silent-modifications
+      (while (< pos limit)
+        (let ((next (next-single-property-change
+                     pos 'mbtype-org-modern-raised nil limit)))
+          (when (get-text-property pos 'mbtype-org-modern-raised)
+            (let ((sub pos))
+              (while (< sub next)
+                (let* ((sub-next (next-single-property-change
+                                  sub 'display nil next))
+                       (disp (get-text-property sub 'display)))
+                  (when (mbtype-org-modern--raised-display-p disp)
+                    (remove-text-properties
+                     sub sub-next '(display nil)))
+                  (setq sub sub-next))))
+            (remove-text-properties
+             pos next '(mbtype-org-modern-raised nil)))
+          (setq pos next))))))
+
+(defun mbtype-org-modern--clean-agenda-display ()
+  "Strip heading badge `display' properties leaked into Org Agenda."
+  (when mbtype-org-modern-mode
+    (mbtype-org-modern--strip-raised-display)))
 
 (defun mbtype-org-modern--heading-face (stars)
   "Return the Org heading face symbol for a line with STARS stars."
@@ -218,6 +259,11 @@ of the string while preserving existing properties like `cursor'."
      nil mbtype-org-modern--align-keywords))
   (font-lock-add-keywords
    nil mbtype-org-modern--align-keywords 'append)
+  (unless (memq 'mbtype-org-modern-raised
+                font-lock-extra-managed-props)
+    (setq-local font-lock-extra-managed-props
+                (cons 'mbtype-org-modern-raised
+                      font-lock-extra-managed-props)))
   (setq mbtype-org-modern--keywords-installed t)
   (mbtype-org-modern--flush-font-lock))
 
@@ -226,6 +272,12 @@ of the string while preserving existing properties like `cursor'."
   (when mbtype-org-modern--keywords-installed
     (font-lock-remove-keywords
      nil mbtype-org-modern--align-keywords)
+    (without-restriction
+      (mbtype-org-modern--strip-raised-display))
+    (when (local-variable-p 'font-lock-extra-managed-props)
+      (setq-local font-lock-extra-managed-props
+                  (remq 'mbtype-org-modern-raised
+                        font-lock-extra-managed-props)))
     (setq mbtype-org-modern--keywords-installed nil)
     (mbtype-org-modern--flush-font-lock)))
 
@@ -442,6 +494,8 @@ Enable and refresh paths are already handled by
 
 (defun mbtype-org-modern--disable ()
   "Disable `mbtype-org-modern-mode' cleanly across all buffers."
+  (remove-hook 'org-agenda-finalize-hook
+               #'mbtype-org-modern--clean-agenda-display)
   (remove-hook 'org-modern-mode-hook #'mbtype-org-modern--sync-buffer)
   (remove-hook 'mbtype-after-refresh-hook
                #'mbtype-org-modern--refresh-buffers)
@@ -472,6 +526,8 @@ vertically centers Org heading badges, preserves badge colors under
         (progn
           (mbtype-register-ui-faces 'mbtype-org-modern
                                     'mbtype-org-modern-face-alist)
+          (add-hook 'org-agenda-finalize-hook
+                    #'mbtype-org-modern--clean-agenda-display -50)
           (add-hook 'org-modern-mode-hook
                     #'mbtype-org-modern--sync-buffer)
           (add-hook 'mbtype-after-refresh-hook

@@ -301,8 +301,11 @@ one inheritance requirement for custom badge faces:
   a buffer-local font-lock pass that computes a ~(raise FACTOR)~ display
   adjustment from the realized heading and badge font metrics so
   keyword, priority, and tag badges sit optically centered inside their
-  boxes.  Disabling ~mbtype-org-modern-mode~ removes the pass and
-  re-fontifies affected buffers.
+  boxes.  It also strips leaked raised ~display~ properties during
+  ~org-agenda-finalize-hook~ so headlines copied from fontified Org
+  buffers stay on the baseline in ~*Org Agenda*~.  Disabling
+  ~mbtype-org-modern-mode~ removes the pass and re-fontifies affected
+  buffers.
 - Preserving ~org-modern~ badges under ~hl-line~ :: In buffers rendered
   by ~org-modern-mode~ or ~org-modern-agenda~ with ~hl-line-mode~ or
   ~global-hl-line-mode~ active, the ~hl-line~ overlay overrides badge
