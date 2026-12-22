@@ -118,7 +118,7 @@ Chinese punctuation: ，。！？；：、“双引号”‘单引号’（括�
 Japanese punctuation: 「引用」『書名』【項目】〔補足〕・ー〜…。
 Korean punctuation: “인용” ‘강조’ (메모) [항목] · … —.
 Fullwidth: ＡＢＣ ａｂｃ ０１２３ ＋－＝ ％ ＆ ＠ ＃ ￥１００。
-ASCII: ABC abc 0123 +-*/= % & @ #; brackets [] {} (); path src/mbtype.el.
+ASCII: ABC abc 0123 +-*/= % & @ #; brackets [] {} (); path lisp/mbtype.el.
 
 Currency and units: ¥100、￥１００、₩12,000、€12.50、18 px、0.94×。
 Boundaries: foo中文bar / foo日本語bar / foo한국어bar.

@@ -80,7 +80,7 @@
                     };
 
                     pname = "mbtype";
-                    src = projectRoot + /src;
+                    src = projectRoot + /lisp;
                     version = "0.1.0";
                   };
 

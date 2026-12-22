@@ -30,10 +30,10 @@ Missing fonts are skipped safely.
 
 *** Emacs Lisp
 
-Add ~src/~ to ~load-path~ and load ~mbtype~:
+Add ~lisp/~ to ~load-path~ and load ~mbtype~:
 
 #+begin_src emacs-lisp
-(add-to-list 'load-path "/path/to/emacs-mbtype/src/")
+(add-to-list 'load-path "/path/to/emacs-mbtype/lisp/")
 (require 'mbtype)
 #+end_src
 

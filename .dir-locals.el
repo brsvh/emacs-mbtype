@@ -7,7 +7,7 @@
     .
     (let* ((root (locate-dominating-file
                   default-directory ".dir-locals.el"))
-           (source (expand-file-name "src/" root)))
+           (source (expand-file-name "lisp/" root)))
       (dolist (variable '(load-path
                           elisp-flymake-byte-compile-load-path))
         (make-local-variable variable)
